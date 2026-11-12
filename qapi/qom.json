@@ -1171,6 +1171,17 @@
 
 
 ##
+# @BoscVideoLoopbackProperties:
+#
+# @socket-path: Optional legacy socket sink for fault injection.
+#
+# Since: 10.1
+##
+{ 'struct': 'BoscVideoLoopbackProperties',
+  'data': { '*socket-path': 'str' },
+  'if': 'CONFIG_MY_VIRTIO_VIDEO_BACKEND' }
+
+##
 # @ObjectType:
 #
 # Features:
@@ -1188,6 +1199,9 @@
     'authz-listfile',
     'authz-pam',
     'authz-simple',
+    { 'name': 'bosc-video-loopback',
+      'if': 'CONFIG_MY_VIRTIO_VIDEO_BACKEND',
+      'features': [ 'unstable' ] },
     'can-bus',
     { 'name': 'can-host-socketcan',
       'if': 'CONFIG_LINUX' },
@@ -1264,6 +1278,8 @@
       'acpi-generic-initiator':     'AcpiGenericInitiatorProperties',
       'acpi-generic-port':          'AcpiGenericPortProperties',
       'authz-list':                 'AuthZListProperties',
+      'bosc-video-loopback':        { 'type': 'BoscVideoLoopbackProperties',
+                                      'if': 'CONFIG_MY_VIRTIO_VIDEO_BACKEND' },
       'authz-listfile':             'AuthZListFileProperties',
       'authz-pam':                  'AuthZPAMProperties',
       'authz-simple':               'AuthZSimpleProperties',
