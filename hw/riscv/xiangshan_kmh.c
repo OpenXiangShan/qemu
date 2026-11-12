@@ -169,6 +169,10 @@ xiangshan_kmh_my_virtio_device_info[] = {
     { "tablet", XIANGSHAN_KMH_MY_VIRTIO_DEVICE_TABLET },
     { "genirq", XIANGSHAN_KMH_MY_VIRTIO_DEVICE_GENIRQ },
     { "iommu", XIANGSHAN_KMH_MY_VIRTIO_DEVICE_IOMMU },
+    { "video-enc", XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_ENC },
+    { "video", XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO },
+    { "video-tx", XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_TX },
+    { "video-rx", XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_RX },
 };
 
 static bool xiangshan_kmh_my_virtio_device_enabled(
@@ -193,6 +197,12 @@ static bool xiangshan_kmh_my_virtio_device_enabled(
         return s->my_virtio_genirq;
     case XIANGSHAN_KMH_MY_VIRTIO_DEVICE_IOMMU:
         return s->my_virtio_iommu;
+    case XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_ENC:
+        return s->my_virtio_video_enc || s->my_virtio_video;
+    case XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO:
+    case XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_TX:
+    case XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_RX:
+        return s->my_virtio_video;
     case XIANGSHAN_KMH_MY_VIRTIO_DEVICE_COUNT:
         break;
     }
@@ -603,6 +613,36 @@ static void xiangshan_kmh_soc_realize(DeviceState *dev, Error **errp)
                                 memmap[XIANGSHAN_KMH_MY_VIRTIO].size);
 
 #ifdef CONFIG_MY_VIRTIO
+    for (unsigned endpoint = 0; endpoint < 4; endpoint++) {
+        XiangshanKmhMyVirtioDevice kind = endpoint == 0 ? XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_ENC :
+            endpoint == 1 ? XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO :
+            endpoint == 2 ? XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_TX : XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_RX;
+
+        if (!xiangshan_kmh_my_virtio_device_enabled(machine, kind)) {
+            continue;
+        }
+        const XiangshanKmhMyVirtioSlot *slot =
+            xiangshan_kmh_soc_my_virtio_slot(s, kind);
+        Object *backend = object_resolve_path_component(
+            object_get_objects_root(), machine->my_virtio_video_backend);
+        DeviceState *video;
+
+        if (!object_class_by_name("my-virtio-video-enc") || !backend ||
+            s->my_virtio_packed ||
+            (s->my_virtio_iommu_device_mask &
+             BIT(kind))) {
+            error_report("video-enc requires the video backend build, split rings, "
+                         "direct DMA and a my-virtio-video-backend object");
+            exit(1);
+        }
+        video = qdev_new("my-virtio-video-enc");
+        qdev_prop_set_uint32(video, "endpoint", endpoint);
+        qdev_prop_set_uint64(video, "mmio-base", slot->base);
+        object_property_set_link(OBJECT(video), "backend", backend, &error_fatal);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(video), &error_fatal);
+        sysbus_connect_irq(SYS_BUS_DEVICE(video), 0,
+                            qdev_get_gpio_in(DEVICE(s->irqchip), slot->irq));
+    }
 #ifdef CONFIG_MY_VIRTIO_IOMMU
     if (s->my_virtio_iommu) {
         const XiangshanKmhMyVirtioSlot *slot =
@@ -1152,6 +1192,15 @@ static void xiangshan_kmh_fdt_add_my_virtio(XiangshanKmhState *s,
     qemu_fdt_setprop_cell(fdt, name, "interrupt-parent", aplic_s_phandle);
     qemu_fdt_setprop_cells(fdt, name, "interrupts",
                            slot->irq, FDT_IRQ_TYPE_EDGE_RISING);
+    if (slot->device == XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_ENC) {
+        qemu_fdt_setprop_string(fdt, name, "bosc,video-endpoint", "encoder");
+    } else if (slot->device == XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO ||
+               slot->device == XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_RX ||
+               slot->device == XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_TX) {
+        qemu_fdt_setprop_string(fdt, name, "bosc,video-endpoint",
+            slot->device == XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO ? "source" :
+            slot->device == XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_RX ? "loopback-rx" : "tx");
+    }
     if (slot->device == XIANGSHAN_KMH_MY_VIRTIO_DEVICE_IOMMU) {
         qemu_fdt_setprop_cell(fdt, name, "#iommu-cells", 1);
         qemu_fdt_setprop_cell(fdt, name, "phandle", iommu_phandle);
@@ -1682,6 +1731,8 @@ static void xiangshan_kmh_machine_init(MachineState *machine)
     s->soc.my_virtio_net = s->my_virtio_net;
     s->soc.my_virtio_console = s->my_virtio_console;
     s->soc.my_virtio_gpu = s->my_virtio_gpu;
+    s->soc.my_virtio_video_enc = s->my_virtio_video_enc;
+    s->soc.my_virtio_video = s->my_virtio_video;
     s->soc.my_virtio_keyboard = s->my_virtio_keyboard;
     s->soc.my_virtio_mouse = s->my_virtio_mouse;
     s->soc.my_virtio_tablet = s->my_virtio_tablet;
@@ -1802,7 +1853,7 @@ static void xiangshan_kmh_machine_init(MachineState *machine)
             memmap[XIANGSHAN_KMH_DRAM].base :
             riscv_calc_kernel_start_addr(&boot_info, firmware_end_addr);
         riscv_load_kernel(machine, &boot_info, kernel_start_addr,
-                          kvm_enabled(), NULL);
+                          kvm_enabled() || machine->initrd_filename, NULL);
         kernel_entry = boot_info.image_low_addr;
 
         if (machine->firmware && !strcmp(machine->firmware, "none")) {
@@ -1958,6 +2009,42 @@ static bool xiangshan_kmh_get_my_virtio_blk(Object *obj, Error **errp)
     XiangshanKmhState *s = XIANGSHAN_KMH_MACHINE(obj);
 
     return s->my_virtio_blk;
+}
+
+static bool xiangshan_kmh_get_my_virtio_video_enc(Object *obj, Error **errp)
+{
+    return XIANGSHAN_KMH_MACHINE(obj)->my_virtio_video_enc;
+}
+
+static bool xiangshan_kmh_get_my_virtio_video(Object *obj, Error **errp)
+{
+    return XIANGSHAN_KMH_MACHINE(obj)->my_virtio_video;
+}
+
+static void xiangshan_kmh_set_my_virtio_video(Object *obj, bool value, Error **errp)
+{
+    XIANGSHAN_KMH_MACHINE(obj)->my_virtio_video = value;
+}
+
+static void xiangshan_kmh_set_my_virtio_video_enc(Object *obj, bool value,
+                                                Error **errp)
+{
+    XIANGSHAN_KMH_MACHINE(obj)->my_virtio_video_enc = value;
+}
+
+static char *xiangshan_kmh_get_my_virtio_video_backend(Object *obj, Error **errp)
+{
+    return g_strdup(XIANGSHAN_KMH_MACHINE(obj)->my_virtio_video_backend);
+}
+
+static void xiangshan_kmh_set_my_virtio_video_backend(Object *obj,
+                                                     const char *value,
+                                                     Error **errp)
+{
+    XiangshanKmhState *state = XIANGSHAN_KMH_MACHINE(obj);
+
+    g_free(state->my_virtio_video_backend);
+    state->my_virtio_video_backend = g_strdup(value);
 }
 
 static void xiangshan_kmh_set_my_virtio_blk(Object *obj, bool value,
@@ -2404,6 +2491,7 @@ static void xiangshan_kmh_machine_instance_init(Object *obj)
     s->kvm_nested = false;
 #endif
     s->my_virtio_devices = g_strdup("");
+    s->my_virtio_video_backend = g_strdup("video-loop");
     s->my_virtio_iommu_devices = g_strdup("");
     s->my_virtio_iommu_mode_str = g_strdup("s1");
     s->my_virtio_blk_image = g_strdup("disk.img");
@@ -2511,6 +2599,15 @@ static void xiangshan_kmh_machine_class_init(ObjectClass *klass, const void *dat
                                    xiangshan_kmh_set_my_virtio_blk);
     object_class_property_set_description(klass, "my-virtio-blk",
                                           "Enable my-virtio block device");
+    object_class_property_add_bool(klass, "my-virtio-video-enc",
+                                   xiangshan_kmh_get_my_virtio_video_enc,
+                                   xiangshan_kmh_set_my_virtio_video_enc);
+    object_class_property_add_bool(klass, "my-virtio-video",
+                                   xiangshan_kmh_get_my_virtio_video,
+                                   xiangshan_kmh_set_my_virtio_video);
+    object_class_property_add_str(klass, "my-virtio-video-backend",
+                                  xiangshan_kmh_get_my_virtio_video_backend,
+                                  xiangshan_kmh_set_my_virtio_video_backend);
 
     object_class_property_add_bool(klass, "my-virtio-net",
                                    xiangshan_kmh_get_my_virtio_net,

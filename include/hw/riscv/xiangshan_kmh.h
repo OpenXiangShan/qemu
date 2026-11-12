@@ -40,6 +40,10 @@ typedef enum XiangshanKmhMyVirtioDevice {
     XIANGSHAN_KMH_MY_VIRTIO_DEVICE_TABLET,
     XIANGSHAN_KMH_MY_VIRTIO_DEVICE_GENIRQ,
     XIANGSHAN_KMH_MY_VIRTIO_DEVICE_IOMMU,
+    XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_ENC,
+    XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO,
+    XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_TX,
+    XIANGSHAN_KMH_MY_VIRTIO_DEVICE_VIDEO_RX,
     XIANGSHAN_KMH_MY_VIRTIO_DEVICE_COUNT,
 } XiangshanKmhMyVirtioDevice;
 
@@ -74,6 +78,8 @@ typedef struct XiangshanKmhSoCState {
     bool my_virtio_net;
     bool my_virtio_console;
     bool my_virtio_gpu;
+    bool my_virtio_video_enc;
+    bool my_virtio_video;
     bool my_virtio_keyboard;
     bool my_virtio_mouse;
     bool my_virtio_tablet;
@@ -127,6 +133,8 @@ typedef struct XiangshanKmhState {
     bool my_virtio_net;
     bool my_virtio_console;
     bool my_virtio_gpu;
+    bool my_virtio_video_enc;
+    bool my_virtio_video;
     bool my_virtio_keyboard;
     bool my_virtio_mouse;
     bool my_virtio_tablet;
@@ -149,6 +157,7 @@ typedef struct XiangshanKmhState {
 #endif
     void *my_virtio_ui;
     char *my_virtio_devices;
+    char *my_virtio_video_backend;
     char *my_virtio_iommu_devices;
     char *my_virtio_iommu_mode_str;
     char *my_virtio_blk_image;
