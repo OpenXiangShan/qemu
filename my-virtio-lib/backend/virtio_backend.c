@@ -95,6 +95,14 @@ virtio_backend_create(const struct virtio_backend_config *config)
 		ret = -ENOTSUP;
 #endif
 		break;
+	case VIRTIO_BACKEND_VIDEO_GROUP:
+	case VIRTIO_BACKEND_VIDEO:
+#if VIRTIO_BACKEND_HAS_VIDEO
+		ret = virtio_backend_video_create(backend, config);
+#else
+		ret = -ENOTSUP;
+#endif
+		break;
 	case VIRTIO_BACKEND_UI:
 #if VIRTIO_BACKEND_HAS_UI_VNC
 		ret = virtio_backend_ui_create(backend, config);
