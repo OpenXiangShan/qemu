@@ -176,10 +176,13 @@ unsigned int virtio_queue_max_desc(struct virtio_queue *vq);
 void virtio_queue_set_avail_event(struct virtio_queue *vq);
 void virtio_queue_set_used_elem(struct virtio_queue *vq,
 				uint32_t head, uint32_t len);
+int virtio_queue_set_used_elem_checked(struct virtio_queue *vq, uint32_t head,
+				       uint32_t len);
 void my_virtio_queue_reset(struct virtio_queue *vq);
 int virtio_queue_get_desc(struct virtio_queue *vq, unsigned short indx,
 			  struct vring_desc *desc);
 unsigned short virtio_queue_pop(struct virtio_queue *vq);
+int virtio_queue_pop_checked(struct virtio_queue *vq, uint16_t *head);
 bool virtio_queue_available(struct virtio_queue *vq);
 bool virtio_queue_should_signal(struct virtio_queue *vq);
 int virtio_queue_setup(struct virtio_device *dev, struct virtio_queue *vq,

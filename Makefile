@@ -2,6 +2,11 @@ CC := gcc
 AR := ar
 CMAKE := cmake
 CFLAGS := -Wall -g -O0 -std=gnu99
+PIC ?= n
+ifeq ($(PIC),y)
+override CFLAGS += -fPIC
+LIBQEMU_SLIRP_ARGS := CFLAGS="$(CFLAGS)"
+endif
 GLIB_CFLAGS := $(shell pkg-config --cflags glib-2.0 2>/dev/null)
 LIBVNCSERVER_DIR := third_party/libvncserver
 LIBSLIRP_DIR := third_party/libslirp
@@ -15,6 +20,7 @@ BACKEND_MRI := $(BUILD_DIR)/libMyVirtio_backend.mri
 LIBVNCSERVER_CFLAGS := -I$(LIBVNCSERVER_DIR)/include -I$(LIBVNCSERVER_BUILD_DIR)/include
 LIBSLIRP_CFLAGS := -I$(LIBSLIRP_DIR)/src -I$(LIBSLIRP_BUILD_DIR)/src
 LIBVNCSERVER_CMAKE_FLAGS := \
+	$(if $(filter y,$(PIC)),-DCMAKE_POSITION_INDEPENDENT_CODE=ON) \
 	-S $(LIBVNCSERVER_DIR) \
 	-B $(LIBVNCSERVER_BUILD_DIR) \
 	-DCMAKE_BUILD_TYPE=Release \
@@ -44,7 +50,7 @@ LIBVNCSERVER_CMAKE_FLAGS := \
 	-DWITH_XCB=OFF \
 	-DWITH_EXAMPLES=OFF \
 	-DWITH_TESTS=OFF
-VIRTIO_CFLAGS := -Ivirtio
+VIRTIO_CFLAGS := -Ivirtio -Ibackend
 IOMMU_REFMODEL_DIR := third_party/iommu_refmodel
 IOMMU_REFMODEL_CFLAGS := -I$(IOMMU_REFMODEL_DIR)/include \
 	-I$(IOMMU_REFMODEL_DIR)/libiommu/include
@@ -57,6 +63,7 @@ BACKEND_CONSOLE ?= n
 BACKEND_GPU ?= n
 BACKEND_INPUT ?= n
 BACKEND_UI_VNC ?= n
+BACKEND_VIDEO ?= n
 
 backend_enabled = $(filter 1 y yes true,$(strip $(1)))
 BACKEND_DEFS := \
@@ -65,14 +72,18 @@ BACKEND_DEFS := \
 	-DVIRTIO_BACKEND_HAS_CONSOLE=$(if $(call backend_enabled,$(BACKEND_CONSOLE)),1,0) \
 	-DVIRTIO_BACKEND_HAS_GPU=$(if $(call backend_enabled,$(BACKEND_GPU)),1,0) \
 	-DVIRTIO_BACKEND_HAS_INPUT=$(if $(call backend_enabled,$(BACKEND_INPUT)),1,0) \
+	-DVIRTIO_BACKEND_HAS_VIDEO=$(if $(call backend_enabled,$(BACKEND_VIDEO)),1,0) \
 	-DVIRTIO_BACKEND_HAS_UI_VNC=$(if $(call backend_enabled,$(BACKEND_UI_VNC)),1,0)
-BACKEND_CFLAGS := -Ibackend $(BACKEND_DEFS)
+BACKEND_CFLAGS := -Ibackend -Ivirtio $(BACKEND_DEFS)
 
 VIRTIO_SRCS := virtio/fifo.c virtio/utils.c virtio/virtio.c \
 	virtio/virtio_blk.c virtio/virtio_console.c virtio/virtio_mmio.c \
 	virtio/virtio_gbus.c \
 	virtio/virtio_net.c virtio/virtio_gpu.c virtio/virtio_input.c \
-	virtio/virtio_genirq.c \
+	virtio/virtio_genirq.c virtio/virtio_video_resource.c \
+	virtio/virtio_video_v10_wire.c virtio/virtio_video_v10_queue.c \
+	virtio/virtio_video_v10_stream.c virtio/virtio_video.c \
+	virtio/bosc_video_v10_caps.c \
 	virtio/virtio_iommu.c \
 	virtio/virtio_pci.c \
 	virtio/virtio_wrapper.c
@@ -107,15 +118,34 @@ ifneq ($(call backend_enabled,$(BACKEND_UI_VNC)),)
 BACKEND_SRCS += backend/virtio_backend_ui_vnc.c
 BACKEND_ARCHIVES += $(LIBVNCSERVER_ARCHIVE)
 endif
+VIDEO_INSTALL := $(abspath $(BUILD_DIR)/video-deps/install)
+VIDEO_DEPS := $(VIDEO_INSTALL)/lib/libavcodec.a $(VIDEO_INSTALL)/lib/libavutil.a \
+	$(VIDEO_INSTALL)/lib/libvpx.a
+VIDEO_SOURCE_DIRS := third_party/libvpx third_party/ffmpeg
+VIDEO_CONFIGURES := $(addsuffix /configure,$(VIDEO_SOURCE_DIRS))
+ifneq ($(call backend_enabled,$(BACKEND_VIDEO)),)
+$(foreach configure,$(VIDEO_CONFIGURES),\
+	$(if $(wildcard $(configure)),,\
+		$(error BACKEND_VIDEO=y requires subtree source $(configure))))
+VIDEO_SOURCE_FILES := $(shell find $(VIDEO_SOURCE_DIRS) -type f)
+BACKEND_SRCS += backend/virtio_backend_video.c backend/bosc_video_codec.c \
+	backend/bosc_video_encoder.c backend/bosc_video_loop.c \
+	backend/bosc_video_socket.c backend/bosc_video_bridge.c
+BACKEND_ARCHIVES += $(VIDEO_DEPS)
+BACKEND_CFLAGS += -I$(VIDEO_INSTALL)/include
+endif
 BACKEND_ADDLIB_CMDS := $(foreach lib,$(abspath $(BACKEND_ARCHIVES)),echo "ADDLIB $(lib)";)
 BACKEND_HEADERS := $(wildcard backend/*.h)
 BACKEND_OBJS := $(patsubst backend/%.c,$(BUILD_DIR)/backend/%.backend.o,$(BACKEND_SRCS))
 TARGET := $(OUTPUT_DIR)/libMyVirtio.a
 BACKEND_TARGET := $(OUTPUT_DIR)/libMyVirtio_backend.a
-TEST_SRCS := tests/virtio_iommu_smoke.c
+TEST_SRCS := tests/virtio_iommu_smoke.c tests/virtio_blk_dma_test.c \
+	tests/virtio_video_resource_test.c \
+	tests/virtio_video_v10_wire_test.c tests/virtio_video_vq_chain_test.c \
+	tests/virtio_video_v10_eventq_test.c tests/virtio_video_v10_stream_test.c
 TEST_BINS := $(patsubst tests/%.c,$(BUILD_DIR)/tests/%,$(TEST_SRCS))
 
-.PHONY: all clean test
+.PHONY: all clean test force-config
 
 all: $(TARGET) $(BACKEND_TARGET)
 
@@ -130,7 +160,16 @@ $(LIBVNCSERVER_ARCHIVE):
 
 $(LIBSLIRP_ARCHIVE):
 	$(MAKE) -C $(LIBSLIRP_DIR) BUILD_DIR=$(abspath $(LIBSLIRP_BUILD_DIR)) \
-		CC="$(CC)" AR="$(AR)" PKG_CONFIG=pkg-config
+		CC="$(CC)" AR="$(AR)" PKG_CONFIG=pkg-config $(LIBQEMU_SLIRP_ARGS)
+
+$(VIDEO_INSTALL)/.built: tools/build-video-deps.sh \
+	third_party/video/SOURCES.md $(VIDEO_SOURCE_FILES)
+	CC="$(CC)" AR="$(AR)" tools/build-video-deps.sh \
+		third_party $(abspath $(BUILD_DIR)/video-deps)
+	touch $@
+
+$(VIDEO_DEPS): $(VIDEO_INSTALL)/.built
+	@test -f $@
 
 $(BACKEND_TARGET): $(BACKEND_OBJS) $(BACKEND_ARCHIVES)
 	@mkdir -p $(OUTPUT_DIR) $(BUILD_DIR)
@@ -146,7 +185,16 @@ $(BACKEND_TARGET): $(BACKEND_OBJS) $(BACKEND_ARCHIVES)
 	$(AR) s $@
 	@cp backend/virtio_backend.h $(OUTPUT_DIR)/
 
-$(BUILD_DIR)/virtio/%.o: virtio/%.c $(VIRTIO_HEADERS)
+# Reusing a build directory after changing backend switches or compiler flags
+# must not silently retain an old dispatch table or non-PIC protocol objects.
+$(BUILD_DIR)/.compile-config: force-config
+	@mkdir -p $(BUILD_DIR)
+	@printf '%s\n' '$(CC) $(CFLAGS) $(BACKEND_CFLAGS)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
+
+$(VIRTIO_OBJS) $(BACKEND_OBJS): $(BUILD_DIR)/.compile-config
+
+$(BUILD_DIR)/virtio/%.o: virtio/%.c $(VIRTIO_HEADERS) backend/virtio_backend.h
 	@mkdir -p $(BUILD_DIR)/virtio
 	$(CC) $(CFLAGS) $(VIRTIO_CFLAGS) $(IOMMU_REFMODEL_CFLAGS) -c $< -o $@
 
@@ -158,11 +206,15 @@ $(BUILD_DIR)/third_party/iommu_refmodel/%.o: \
 	$(CC) $(CFLAGS) $(IOMMU_REFMODEL_CFLAGS) -Wno-unused-parameter \
 		-Wno-implicit-fallthrough -Wno-uninitialized -c $< -o $@
 
-$(BUILD_DIR)/backend/%.backend.o: backend/%.c $(BACKEND_HEADERS)
+$(BUILD_DIR)/backend/%.backend.o: backend/%.c $(BACKEND_HEADERS) $(VIRTIO_HEADERS)
 	@mkdir -p $(BUILD_DIR)/backend
 	$(CC) $(CFLAGS) $(BACKEND_CFLAGS) $(GLIB_CFLAGS) $(LIBSLIRP_CFLAGS) $(LIBVNCSERVER_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/backend/virtio_backend_ui_vnc.backend.o: $(LIBVNCSERVER_ARCHIVE)
+$(BUILD_DIR)/backend/virtio_backend_video.backend.o \
+$(BUILD_DIR)/backend/bosc_video_codec.backend.o \
+$(BUILD_DIR)/backend/bosc_video_bridge.backend.o: $(VIDEO_DEPS)
+
 $(BUILD_DIR)/backend/virtio_backend_net.backend.o: $(LIBSLIRP_ARCHIVE)
 
 $(BUILD_DIR)/tests/%: tests/%.c $(TARGET)
@@ -170,7 +222,7 @@ $(BUILD_DIR)/tests/%: tests/%.c $(TARGET)
 	$(CC) $(CFLAGS) $(VIRTIO_CFLAGS) $< $(TARGET) -o $@
 
 test: all $(TEST_BINS)
-	@for test_bin in $(TEST_BINS); do "$$test_bin"; done
+	@set -e; for test_bin in $(TEST_BINS); do "$$test_bin"; done
 
 clean:
 	rm -rf $(BUILD_DIR)

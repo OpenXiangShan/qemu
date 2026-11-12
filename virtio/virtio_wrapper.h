@@ -14,6 +14,9 @@
 #define VIRTIO_EMU_NAME_TABLET  "virtio_tablet"
 #define VIRTIO_EMU_NAME_GENIRQ  "virtio_genirq"
 #define VIRTIO_EMU_NAME_IOMMU   "virtio_iommu"
+#define VIRTIO_EMU_NAME_VIDEO   "virtio_video"
+#define VIRTIO_EMU_NAME_VIDEO_CAPTURE "bosc_video_capture_v1"
+#define VIRTIO_EMU_NAME_VIDEO_TX "bosc_video_tx_v1"
 
 typedef void *virtio_handle_t;
 
@@ -106,6 +109,8 @@ struct libvirtio_genirq_ops {
 	int (*send_msi)(uint64_t addr, uint32_t data, void *priv);
 };
 
+struct virtio_backend_io;
+
 struct libvirtio_ops {
 	int      (*vprint)(const char *fmt, va_list ap) __attribute__((format(printf, 1, 0)));
 	uint64_t (*mm_alloc)(int size);
@@ -123,6 +128,9 @@ struct libvirtio_ops {
 	struct   libvirtio_gpu_ops gpu_ops;
 	struct   libvirtio_input_ops input_ops;
 	struct   libvirtio_genirq_ops genirq_ops;
+
+	/* Requests are synchronous; successful buffer submits transfer ownership. */
+	int (*backend_write)(const struct virtio_backend_io *io, void *priv);
 };
 
 struct virtio_gbus_ops {

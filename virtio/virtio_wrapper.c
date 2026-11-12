@@ -11,6 +11,7 @@
 #include "virtio_input.h"
 #include "virtio_genirq.h"
 #include "virtio_iommu.h"
+#include "virtio_video.h"
 
 /*
  * Copyright (c) 2026 Beijing Institute of Open Source Chip (BOSC)
@@ -88,6 +89,21 @@ static struct virtio_wrapper_dev_info virtio_dev_info[] = {
 		virtio_iommu_emulator_create,
 		{ .class_code = 0x08, .subclass = 0x06,
 		  .device_cfg_len = sizeof(struct virtio_iommu_config) },
+	},
+	{
+		VIRTIO_EMU_NAME_VIDEO,
+		virtio_video_emulator_create,
+		{ .class_code = 0x04, .device_cfg_len = 8 },
+	},
+	{
+		VIRTIO_EMU_NAME_VIDEO_CAPTURE,
+		virtio_video_capture_emulator_create,
+		{ .class_code = 0x04, .device_cfg_len = 12 }
+	},
+	{
+		VIRTIO_EMU_NAME_VIDEO_TX,
+		virtio_video_tx_emulator_create,
+		{ .class_code = 0x04, .device_cfg_len = 12 }
 	},
 };
 

@@ -21,6 +21,8 @@ enum virtio_backend_type {
 	VIRTIO_BACKEND_GPU,
 	VIRTIO_BACKEND_INPUT,
 	VIRTIO_BACKEND_UI,
+	VIRTIO_BACKEND_VIDEO_GROUP,
+	VIRTIO_BACKEND_VIDEO,
 };
 
 enum virtio_backend_event {
@@ -34,6 +36,15 @@ enum virtio_backend_io_type {
 	VIRTIO_BACKEND_IO_STREAM,
 	VIRTIO_BACKEND_IO_GPU_CMD,
 	VIRTIO_BACKEND_IO_INPUT_EVENT,
+	VIRTIO_BACKEND_IO_REQUEST,
+	VIRTIO_BACKEND_IO_RUNTIME,
+};
+
+enum virtio_backend_video_role {
+	VIRTIO_BACKEND_VIDEO_ENCODER = 0,
+	VIRTIO_BACKEND_VIDEO_SOURCE,
+	VIRTIO_BACKEND_VIDEO_TX,
+	VIRTIO_BACKEND_VIDEO_RX,
 };
 
 enum virtio_backend_blk_op {
@@ -135,6 +146,15 @@ struct virtio_backend_config {
 			uint32_t width;
 			uint32_t height;
 		} ui;
+
+		struct {
+			const char *socket_path;
+		} video_group;
+
+		struct {
+			virtio_backend_handle_t group;
+			enum virtio_backend_video_role role;
+		} video;
 	} u;
 };
 
@@ -156,6 +176,10 @@ struct virtio_backend_io {
 			void *resp;
 			size_t *resp_len;
 		} gpu;
+		struct {
+			uint64_t virtual_ns;
+			int running;
+		} runtime;
 	} u;
 };
 
@@ -191,6 +215,13 @@ int virtio_backend_write(virtio_backend_handle_t handle,
 int virtio_backend_read(virtio_backend_handle_t handle,
 			struct virtio_backend_io *io);
 
+/*
+ * read() borrows a completion record until read_done(). Its token identifies
+ * the backend queue entry, never a submitted resource. consumed=0 keeps the
+ * record for retry; consumed=1 acknowledges delivery to the protocol layer.
+ * Guest buffer ownership is released only by the protocol completion event.
+ * Event callbacks may run on workers: schedule work, do not reenter a backend.
+ */
 int virtio_backend_read_done(virtio_backend_handle_t handle,
 			     uint64_t token, int consumed);
 

@@ -382,6 +382,37 @@ static void virtio_queue_split_set_used_elem(struct virtio_queue *vq,
 	}
 }
 
+int virtio_queue_set_used_elem_checked(struct virtio_queue *vq, uint32_t head,
+				       uint32_t len)
+{
+	struct vring_used_elem used_elem = { .id = head, .len = len };
+	uint64_t used_idx_pa, used_elem_pa;
+	uint16_t used_idx, next_idx;
+	uint32_t slot;
+
+	if (!vq || vq->layout != VIRTIO_QUEUE_LAYOUT_SPLIT || !vq->vdev ||
+	    !vq->desc_count || vq->desc_count > VIRTIO_QUEUE_MAX_DESC ||
+	    vq->vring.num != vq->desc_count || !vq->vring.used_pa ||
+	    head >= vq->desc_count)
+		return VIRTIO_EINVALID;
+	used_idx_pa = vq->vring.used_pa + offsetof(struct vring_used, idx);
+	if (my_guest_physical_read(vq->vdev, used_idx_pa, &used_idx,
+				   sizeof(used_idx)) != sizeof(used_idx))
+		return VIRTIO_EIO;
+	slot = umod32(used_idx, vq->desc_count);
+	used_elem_pa =
+		vq->vring.used_pa + offsetof(struct vring_used, ring[slot]);
+	if (my_guest_physical_write(vq->vdev, used_elem_pa, &used_elem,
+				    sizeof(used_elem)) != sizeof(used_elem))
+		return VIRTIO_EIO;
+	__sync_synchronize();
+	next_idx = used_idx + 1;
+	if (my_guest_physical_write(vq->vdev, used_idx_pa, &next_idx,
+				    sizeof(next_idx)) != sizeof(next_idx))
+		return VIRTIO_EIO;
+	return 0;
+}
+
 static void virtio_queue_packed_set_used_elem(struct virtio_queue *vq,
 						      uint32_t head, uint32_t len)
 {
@@ -508,28 +539,39 @@ int virtio_queue_get_desc(struct virtio_queue *vq, unsigned short indx,
 	return 0;
 }
 
-unsigned short virtio_queue_pop(struct virtio_queue *vq)
+int virtio_queue_pop_checked(struct virtio_queue *vq, uint16_t *head)
 {
 	uint16_t val;
-	uint32_t ret;
+	uint32_t slot, ret;
 	uint64_t avail_pa;
 
-	if (!vq) {
-		return 0;
-	}
+	if (!vq || !head || !vq->desc_count ||
+	    vq->desc_count > VIRTIO_QUEUE_MAX_DESC)
+		return VIRTIO_EINVALID;
 
-	ret = umod32((uint32_t)vq->last_avail_idx++, vq->desc_count);
+	slot = umod32((uint32_t)vq->last_avail_idx, vq->desc_count);
 
-	avail_pa = vq->vring.avail_pa +
-		   offsetof(struct vring_avail, ring[ret]);
+	avail_pa =
+		vq->vring.avail_pa + offsetof(struct vring_avail, ring[slot]);
 	ret = my_guest_physical_read(vq->vdev, avail_pa, &val, sizeof(val));
 	if (ret != sizeof(val)) {
 		my_print(vq->vdev, "%s: read failed at avail_pa=0x%lx\n",
 			 __FUNCTION__, avail_pa);
-		return 0;
+		return VIRTIO_EIO;
 	}
+	vq->last_avail_idx++;
+	if (val >= vq->desc_count)
+		return VIRTIO_EINVALID;
+	*head = val;
+	return 0;
+}
 
-	return val;
+unsigned short virtio_queue_pop(struct virtio_queue *vq)
+{
+	uint16_t head = 0;
+
+	virtio_queue_pop_checked(vq, &head);
+	return head;
 }
 
 bool virtio_queue_available(struct virtio_queue *vq)
@@ -755,37 +797,14 @@ int virtio_queue_setup_addr(struct virtio_device *dev, struct virtio_queue *vq,
 				      used_addr, desc_count);
 }
 
-static unsigned next_desc(struct virtio_queue *vq,
-			  struct vring_desc *desc,
-			  uint32_t i, uint32_t max)
-{
-	int rc;
-	uint32_t next;
-
-	if (!(desc->flags & VMM_VRING_DESC_F_NEXT)) {
-		return max;
-	}
-
-	next = desc->next;
-
-	rc = virtio_queue_get_desc(vq, next, desc);
-	if (rc) {
-		my_print(vq->vdev, "%s: failed to get descriptor next=%d error=%d\n",
-			 __FUNCTION__, next, rc);
-		return max;
-	}
-
-	return next;
-}
-
-int virtio_queue_get_head_iovec(struct virtio_queue *vq,
-				uint16_t head, struct virtio_iovec *iov,
-				uint32_t *ret_iov_cnt, uint32_t *ret_total_len,
-				uint16_t *ret_head)
+int virtio_queue_get_head_iovec(struct virtio_queue *vq, uint16_t head,
+				struct virtio_iovec *iov, uint32_t *ret_iov_cnt,
+				uint32_t *ret_total_len, uint16_t *ret_head)
 {
 	int i, rc = 0;
 	uint16_t idx, max;
 	struct vring_desc desc;
+	uint8_t seen[VIRTIO_QUEUE_MAX_DESC] = { 0 };
 
 	if (!vq || !iov || virtio_queue_is_packed(vq)) {
 		rc = VIRTIO_EINVALID;
@@ -805,28 +824,34 @@ int virtio_queue_get_head_iovec(struct virtio_queue *vq,
 	}
 
 	max = virtio_queue_max_desc(vq);
+	if (!max || max > VIRTIO_QUEUE_MAX_DESC || idx >= max) {
+		rc = VIRTIO_EINVALID;
+		goto fail;
+	}
 
 	rc = virtio_queue_get_desc(vq, idx, &desc);
 	if (rc) {
-		my_print(vq->vdev, "%s: failed to get descriptor idx=%d error=%d\n",
+		my_print(vq->vdev,
+			 "%s: failed to get descriptor idx=%d error=%d\n",
 			 __FUNCTION__, idx, rc);
 		goto fail;
 	}
 
-	if (desc.flags & VMM_VRING_DESC_F_INDIRECT) {
-#if 0
-		max = desc[idx].len / sizeof(struct vring_desc);
-		desc = guest_flat_to_host(kvm, desc[idx].addr);
-		idx = 0;
-#endif
-		my_print(vq->vdev, "%s: indirect descriptor not supported idx=%d\n",
-			 __FUNCTION__, idx);
-		rc = VIRTIO_ENOTSUPP;
-		goto fail;
-	}
-
 	i = 0;
-	do {
+	for (;;) {
+		if (i >= max || seen[idx]) {
+			rc = VIRTIO_EOVERFLOW;
+			goto fail;
+		}
+		seen[idx] = 1;
+		if (desc.flags & VMM_VRING_DESC_F_INDIRECT) {
+			rc = VIRTIO_ENOTSUPP;
+			goto fail;
+		}
+		if (ret_total_len && desc.len > UINT32_MAX - *ret_total_len) {
+			rc = VIRTIO_EOVERFLOW;
+			goto fail;
+		}
 		iov[i].addr = desc.addr;
 		iov[i].len = desc.len;
 
@@ -835,13 +860,23 @@ int virtio_queue_get_head_iovec(struct virtio_queue *vq,
 		}
 
 		if (desc.flags & VMM_VRING_DESC_F_WRITE) {
-			iov[i].flags = 1;  /* Write */
+			iov[i].flags = 1; /* Write */
 		} else {
 			iov[i].flags = 0; /* Read */
 		}
 
 		i++;
-	} while ((idx = next_desc(vq, &desc, idx, max)) != max);
+		if (!(desc.flags & VMM_VRING_DESC_F_NEXT))
+			break;
+		idx = desc.next;
+		if (idx >= max || seen[idx] || i >= max) {
+			rc = VIRTIO_EOVERFLOW;
+			goto fail;
+		}
+		rc = virtio_queue_get_desc(vq, idx, &desc);
+		if (rc)
+			goto fail;
+	}
 
 	if (ret_iov_cnt) {
 		*ret_iov_cnt = i;
@@ -974,8 +1009,7 @@ fail:
 	return rc;
 }
 
-int virtio_queue_get_iovec(struct virtio_queue *vq,
-			   struct virtio_iovec *iov,
+int virtio_queue_get_iovec(struct virtio_queue *vq, struct virtio_iovec *iov,
 			   uint32_t *ret_iov_cnt, uint32_t *ret_total_len,
 			   uint16_t *ret_head)
 {
@@ -984,11 +1018,21 @@ int virtio_queue_get_iovec(struct virtio_queue *vq,
 						     ret_total_len, ret_head);
 	}
 
-	uint16_t head = virtio_queue_pop(vq);
+	uint16_t head;
+	int ret = virtio_queue_pop_checked(vq, &head);
 
-	return virtio_queue_get_head_iovec(vq, head, iov,
-					   ret_iov_cnt, ret_total_len,
-					   ret_head);
+	if (ret) {
+		if (ret_iov_cnt)
+			*ret_iov_cnt = 0;
+		if (ret_total_len)
+			*ret_total_len = 0;
+		if (ret_head)
+			*ret_head = 0;
+		return ret;
+	}
+
+	return virtio_queue_get_head_iovec(vq, head, iov, ret_iov_cnt,
+					   ret_total_len, ret_head);
 }
 
 uint32_t virtio_iovec_to_buf_read(struct virtio_device *dev,

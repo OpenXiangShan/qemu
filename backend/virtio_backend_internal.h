@@ -24,6 +24,10 @@
 #define VIRTIO_BACKEND_HAS_UI_VNC 1
 #endif
 
+#ifndef VIRTIO_BACKEND_HAS_VIDEO
+#define VIRTIO_BACKEND_HAS_VIDEO 0
+#endif
+
 struct virtio_backend_packet {
 	struct virtio_backend_packet *next;
 	uint64_t token;
@@ -141,6 +145,9 @@ int virtio_backend_gpu_create(struct virtio_backend *backend,
 			      const struct virtio_backend_config *config);
 
 int virtio_backend_input_create(struct virtio_backend *backend,
+				const struct virtio_backend_config *config);
+
+int virtio_backend_video_create(struct virtio_backend *backend,
 				const struct virtio_backend_config *config);
 
 #endif
