@@ -59,10 +59,12 @@ const QEnumLookup %(c_name)s_lookup = {
 
         features = gen_features(memb.features)
         if features != '0':
+            feats += memb.ifcond.gen_if()
             feats += mcgen('''
         [%(index)s] = %(features)s,
 ''',
                            index=index, features=features)
+            feats += memb.ifcond.gen_endif()
 
     if feats:
         ret += mcgen('''
