@@ -1,6 +1,8 @@
 #ifndef __MY_VIRTIO_H__
 #define __MY_VIRTIO_H__
 
+#include <stddef.h>
+#include <stdint.h>
 #include "hw/irq.h"
 
 #define MY_VIRTIO_IOMMU_RELAY_BASE 0x311e0000ULL
@@ -17,6 +19,14 @@ void *my_virtio_iommu_create(hwaddr start, hwaddr size, qemu_irq irq,
 void my_virtio_blk_create(hwaddr start, hwaddr size, qemu_irq irq,
                           const char *image_path, bool packed,
                           const MyVirtioDmaConfig *dma);
+
+size_t my_virtio_blk_checkpoint_size(void);
+int my_virtio_blk_checkpoint_save(void *buf, size_t len);
+int my_virtio_blk_checkpoint_load(const void *buf, size_t len);
+int my_virtio_blk_checkpoint_inflight(void);
+int my_virtio_blk_checkpoint_quiesce(void);
+int my_virtio_blk_checkpoint_resume(void);
+int my_virtio_blk_checkpoint_backing(uint64_t *bytes, uint8_t sha256[32]);
 void my_virtio_net_create(hwaddr start, hwaddr size, qemu_irq irq,
                           const char *hostfwd, const char *network,
                           const char *netmask, const char *host_ip,

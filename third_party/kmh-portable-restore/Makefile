@@ -49,3 +49,15 @@ $(BUILD_DIR)/native.bin: $(BUILD_DIR)/native-core.o $(BUILD_DIR)/native-start.o 
 .PHONY: native-resources
 native-resources: $(BUILD_DIR)/native-entry.bin $(BUILD_DIR)/native.bin
 	python3 embed-native.py
+
+$(BUILD_DIR)/xiangshan-native-core.o: native.c native-abi.h | $(BUILD_DIR)
+	$(CC) $(NATIVE_FLAGS) -DKMH_NATIVE_CLINT=0x38000000ULL -c $< -o $@
+
+$(BUILD_DIR)/xiangshan-native.bin: $(BUILD_DIR)/xiangshan-native-core.o $(BUILD_DIR)/native-start.o $(BUILD_DIR)/native-return.o native.ld
+	$(CC) $(NATIVE_FLAGS) -march=rv64gcv -Wl,-T,native.ld \
+		-Wl,--no-warn-rwx-segments $(filter %.o,$^) -o $(BUILD_DIR)/xiangshan-native.elf
+	$(OBJCOPY) -O binary $(BUILD_DIR)/xiangshan-native.elf $@
+
+.PHONY: xiangshan-native-resources
+xiangshan-native-resources: $(BUILD_DIR)/native-entry.bin $(BUILD_DIR)/xiangshan-native.bin
+	python3 embed-native.py xiangshan

@@ -1,0 +1,888 @@
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/crc32c.h"
+#include "qemu/error-report.h"
+#include "qemu/main-loop.h"
+#include "hw/riscv/xiangshan_kmh.h"
+#include "third_party/kmh-portable-restore/native-abi.h"
+#include "third_party/kmh-portable-restore/xiangshan-native-resources.inc"
+#ifdef CONFIG_MY_VIRTIO
+#include "hw/misc/my_virtio.h"
+#endif
+#include "hw/intc/riscv_aplic.h"
+#include "hw/intc/riscv_imsic.h"
+#include "hw/intc/riscv_aclint.h"
+#include "system/memory.h"
+#include "exec/cpu-common.h"
+#include "exec/cputlb.h"
+#include "hw/core/cpu.h"
+#include "system/cpus.h"
+#include "system/kvm.h"
+#include "system/runstate.h"
+#include "system/reset.h"
+#include "target/riscv/cpu.h"
+#include "target/riscv/cpu_bits.h"
+#include "target/riscv/internals.h"
+#include "zstd.h"
+
+#define KMH_DRAM_BASE              UINT64_C(0x80000000)
+#define KMH_CPU_RESERVE_SIZE       (64 * MiB)
+#define KMH_CPU_STATE_SIZE         UINT64_C(0x00100000)
+#define KMH_STUB_BASE              KMH_NATIVE_WORK
+#define KMH_DEVICE_STATE_BASE      UINT64_C(0x92000000)
+#define KMH_DEVICE_STATE_SIZE      UINT64_C(0x00400000)
+#define KMH_CPT_MAGIC              UINT64_C(0x31545043484d4b58)
+#define KMH_CPT_VERSION            3U
+#define KMH_CPT_PLATFORM           UINT32_C(0x33564d4b)
+#define KMH_CPT_HEADER_SIZE        KMH_NATIVE_HEADER_SIZE
+#define KMH_CPT_ENTRY_SIZE         32U
+#define KMH_CPT_SECTION_VIRTIO_BLK 2U
+#define KMH_CPT_SECTION_BLK_IMAGE  3U
+#define CPU_MAGIC_OFF              0xECDB0U
+#define CPU_PC_OFF                 0xECDB8U
+#define CPU_MODE_OFF               0xECDC0U
+#define CPU_MTIME_OFF              0xECDC8U
+#define CPU_MTIMECMP_OFF           0xECDD0U
+#define CPU_MISC_OFF               0xECDE0U
+#define CPU_GPR_OFF                0xEDDE0U
+#define CPU_FPR_OFF                0xEDEE8U
+#define CPU_CSR_OFF                0xEDFF0U
+#define CPU_CSR_RESERVED_OFF       0xF5FF8U
+#define CPU_VECTOR_OFF             0xFDFF8U
+#define CPU_MAGIC                  UINT64_C(0xbeef)
+#define KMH_MTIMECMP_ADDR          UINT64_C(0x38004000)
+#define KMH_MTIME_ADDR             UINT64_C(0x3800bff8)
+#define APLIC_STATE_PENDING        (1U << 0)
+#define IMSIC_STATE_PENDING        (1U << 0)
+
+#ifndef QEMU_ALIGN_PTR_UP
+#define QEMU_ALIGN_PTR_UP(p, a) ((typeof(p))QEMU_ALIGN_UP((uintptr_t)(p), (a)))
+#endif
+
+typedef struct KmhCheckpointState {
+    XiangshanKmhState *machine;
+    char *restore_path;
+    char *save_path;
+    VMChangeStateEntry *vmstate_handler;
+    bool restore_pending;
+    bool restored;
+    bool save_pending;
+    bool save_bh_scheduled;
+    bool saving;
+    bool interval_enabled;
+    bool native_pending;
+    RISCVCPU *cpu;
+    DeviceState *mtimer;
+    DeviceState *aplic[8];
+    DeviceState *imsic[128];
+    SerialMM *uart[4];
+    unsigned int num_uart;
+    unsigned int num_aplic;
+    unsigned int num_imsic;
+    uint64_t active_hart_mask;
+    unsigned int active_hart_count;
+    unsigned int trigger_hartid;
+    uint64_t cpu_state_base;
+} KmhCheckpointState;
+
+static KmhCheckpointState kmh_cpt;
+
+static uint32_t get_le32(const uint8_t *p)
+{
+    uint32_t v = 0;
+    for (unsigned int i = 0; i < 4; i++) v |= (uint32_t)p[i] << (i * 8);
+    return v;
+}
+
+static uint64_t get_le64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (unsigned int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (i * 8);
+    return v;
+}
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    for (unsigned int i = 0; i < 4; i++) p[i] = v >> (i * 8);
+}
+
+static void put_le64(uint8_t *p, uint64_t v)
+{
+    for (unsigned int i = 0; i < 8; i++) p[i] = v >> (i * 8);
+}
+
+static uint32_t kmh_crc32c(const uint8_t *bot, size_t len)
+{
+    uint32_t crc = 0;
+    while (len) {
+        unsigned int n = MIN(len, UINT_MAX);
+        crc = crc32c(crc, bot, n) ^ UINT32_MAX;
+        bot += n;
+        len -= n;
+    }
+    return crc ^ UINT32_MAX;
+}
+
+static uint8_t *kmh_ram_ptr(XiangshanKmhState *s, uint64_t pa, size_t len,
+                            Error **errp)
+{
+    MachineState *ms = MACHINE(s);
+    if (pa < KMH_DRAM_BASE || pa - KMH_DRAM_BASE > ms->ram_size ||
+        len > ms->ram_size - (pa - KMH_DRAM_BASE)) {
+        error_setg(errp, "checkpoint reserved range is outside guest DRAM");
+        return NULL;
+    }
+    return memory_region_get_ram_ptr(ms->ram) + pa - KMH_DRAM_BASE;
+}
+
+static bool kmh_cpu_save(XiangshanKmhState *s, Error **errp)
+{
+    MachineState *ms = MACHINE(s);
+    RISCVCPU *cpu;
+    CPURISCVState *env;
+    uint8_t *p;
+    uint64_t mstatus, mepc, val, mtime, mtimecmp;
+    if (ms->smp.cpus != 1) {
+        error_setg(errp, "portable Xiangshan checkpoint v3 supports exactly one hart");
+        return false;
+    }
+    cpu = RISCV_CPU(cpu_by_arch_id(0));
+    env = &cpu->env;
+    if (env->priv > PRV_S || env->virt_enabled) {
+        error_setg(errp, "native v3 checkpoint requires nonvirtualized U/S mode");
+        return false;
+    }
+    if (cpu->cfg.vlenb != 16) {
+        error_setg(errp, "portable Xiangshan checkpoint v3 requires VLEN=128");
+        return false;
+    }
+    p = kmh_ram_ptr(s, kmh_cpt.cpu_state_base, KMH_CPU_STATE_SIZE, errp);
+    if (!p) return false;
+    memset(p, 0, KMH_CPU_STATE_SIZE);
+    for (unsigned int i = 0; i < 32; i++) {
+        put_le64(p + CPU_GPR_OFF + i * 8, env->gpr[i]);
+        put_le64(p + CPU_FPR_OFF + i * 8, env->fpr[i]);
+    }
+    for (unsigned int i = 0; i < CSR_TABLE_SIZE; i++) {
+        val = 0;
+        if (csr_ops[i].predicate &&
+            riscv_csrrw_debug(env, i, &val, 0, 0) == RISCV_EXCP_NONE) {
+            put_le64(p + CPU_CSR_OFF + i * 8, val);
+        }
+    }
+    memcpy(p + CPU_VECTOR_OFF, env->vreg, 32 * cpu->cfg.vlenb);
+    mstatus = env->mstatus;
+    mepc = env->pc;
+    if (env->priv != PRV_M) {
+        mstatus = set_field(mstatus, MSTATUS_MPIE,
+                            get_field(mstatus, MSTATUS_MIE));
+        mstatus = set_field(mstatus, MSTATUS_MIE, 0);
+        mstatus = set_field(mstatus, MSTATUS_MPP, env->priv);
+        mstatus = set_field(mstatus, MSTATUS_MPV, env->virt_enabled);
+    }
+    put_le64(p + CPU_CSR_OFF + CSR_MSTATUS * 8, mstatus);
+    put_le64(p + CPU_CSR_OFF + CSR_MEPC * 8, mepc);
+    cpu_physical_memory_read(KMH_MTIME_ADDR, &mtime, sizeof(mtime));
+    cpu_physical_memory_read(KMH_MTIMECMP_ADDR, &mtimecmp, sizeof(mtimecmp));
+    put_le64(p + CPU_MAGIC_OFF, CPU_MAGIC);
+    put_le64(p + CPU_PC_OFF, env->pc);
+    put_le64(p + CPU_MODE_OFF, env->priv);
+    put_le64(p + CPU_MTIME_OFF, mtime);
+    put_le64(p + CPU_MTIMECMP_OFF, mtimecmp);
+    put_le32(p + CPU_MISC_OFF, KMH_NATIVE_CPU_ABI);
+    put_le32(p + CPU_MISC_OFF + 4, cpu->cfg.vlenb);
+    put_le64(p + CPU_MISC_OFF + 8, env->mstatus);
+    put_le64(p + CPU_MISC_OFF + 16, env->mepc);
+    cpu_physical_memory_read(0x38000000, p + CPU_MISC_OFF + 24, 4);
+    put_le64(p + CPU_MISC_OFF + 32, env->profiling_insns);
+    put_le64(p + CPU_CSR_RESERVED_OFF, ms->smp.cpus);
+    return true;
+}
+
+static bool kmh_aia_quiet(XiangshanKmhState *s)
+{
+    DeviceState *aplic_devs[] = { s->soc.aplic_m, s->soc.aplic_s };
+    for (unsigned int d = 0; d < ARRAY_SIZE(aplic_devs); d++) {
+        RISCVAPLICState *a = aplic_devs[d] ? RISCV_APLIC(aplic_devs[d]) : NULL;
+        if (!a) continue;
+        for (unsigned int i = 1; i < a->num_irqs; i++) {
+            if (a->state[i] & APLIC_STATE_PENDING) return false;
+        }
+    }
+    for (unsigned int h = 0; h < MACHINE(s)->smp.cpus; h++) {
+        DeviceState *imsic_devs[] = { s->soc.imsic_m[h], s->soc.imsic_s[h] };
+        for (unsigned int d = 0; d < ARRAY_SIZE(imsic_devs); d++) {
+            RISCVIMSICState *i = imsic_devs[d] ? RISCV_IMSIC(imsic_devs[d]) : NULL;
+            if (!i) continue;
+            for (unsigned int n = 1; n < i->num_eistate; n++) {
+                if (i->eistate[n] & IMSIC_STATE_PENDING) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void put_entry(uint8_t *e, uint32_t type, uint64_t off,
+                      uint64_t len, uint32_t crc)
+{
+    put_le32(e, type);
+    put_le32(e + 4, 0);
+    put_le64(e + 8, off);
+    put_le64(e + 16, len);
+    put_le32(e + 24, crc);
+}
+
+#include "xiangshan_kmh_checkpoint_native.c.inc"
+
+static bool kmh_prepare_directory(XiangshanKmhState *s, Error **errp)
+{
+    MachineState *ms = MACHINE(s);
+    uint8_t *dir, *entry, *p;
+    size_t native_len;
+    unsigned int sections = 1;
+#ifdef CONFIG_MY_VIRTIO
+    size_t virtio_len;
+    uint64_t disk_size;
+    uint8_t sha[32];
+
+    if (s->my_virtio_blk) {
+        sections = 3;
+    }
+#endif
+    dir = kmh_ram_ptr(s, KMH_DEVICE_STATE_BASE, KMH_DEVICE_STATE_SIZE, errp);
+    if (!dir) return false;
+    memset(dir, 0, KMH_DEVICE_STATE_SIZE);
+    g_autoptr(GByteArray) ops = g_byte_array_new();
+    if (!kmh_native_program(s, ops, errp)) return false;
+    native_len = KMH_NATIVE_OPS_OFFSET + ops->len + KMH_NATIVE_SEGMENT_SIZE;
+#ifdef CONFIG_MY_VIRTIO
+    virtio_len = s->my_virtio_blk ? my_virtio_blk_checkpoint_size() : 0;
+#endif
+    p = QEMU_ALIGN_PTR_UP(dir + KMH_CPT_HEADER_SIZE + sections * KMH_CPT_ENTRY_SIZE, 64);
+    entry = dir + KMH_CPT_HEADER_SIZE;
+    kmh_native_encode(s, dir, p, ops);
+    put_entry(entry, KMH_NATIVE_SECTION, p - dir, native_len, kmh_crc32c(p, native_len));
+    entry += KMH_CPT_ENTRY_SIZE;
+    p = QEMU_ALIGN_PTR_UP(p + native_len, 64);
+#ifdef CONFIG_MY_VIRTIO
+    if (s->my_virtio_blk) {
+        int ret = my_virtio_blk_checkpoint_save(p, virtio_len);
+        if (ret) {
+            error_setg(errp, "my-virtio-blk portable export failed: %d", ret);
+            return false;
+        }
+        put_entry(entry, KMH_CPT_SECTION_VIRTIO_BLK, p - dir, virtio_len,
+                  kmh_crc32c(p, virtio_len));
+        entry += KMH_CPT_ENTRY_SIZE;
+        p = QEMU_ALIGN_PTR_UP(p + virtio_len, 64);
+        if (my_virtio_blk_checkpoint_backing(&disk_size, sha)) {
+            error_setg(errp, "failed to identify my-virtio-blk backing image");
+            return false;
+        }
+        put_le32(p, 0x31474d49U);
+        put_le32(p + 4, 1);
+        put_le64(p + 8, disk_size);
+        memcpy(p + 16, sha, sizeof(sha));
+        put_entry(entry, KMH_CPT_SECTION_BLK_IMAGE, p - dir, 48, kmh_crc32c(p, 48));
+        p += 48;
+    }
+#endif
+    if (p > dir + KMH_DEVICE_STATE_SIZE) {
+        error_setg(errp, "portable device directory overflow");
+        return false;
+    }
+    put_le64(dir, KMH_CPT_MAGIC);
+    put_le32(dir + 8, KMH_CPT_VERSION);
+    put_le32(dir + 12, KMH_CPT_HEADER_SIZE);
+    put_le32(dir + 16, KMH_CPT_PLATFORM);
+    put_le32(dir + 20, ms->smp.cpus);
+    put_le32(dir + 24, sections);
+    put_le32(dir + 28, p - dir);
+    put_le64(dir + 32, ms->ram_size);
+    put_le64(dir + 40, RISCV_CPU(cpu_by_arch_id(0))->env.profiling_insns);
+    put_le32(dir + 48, 0);
+    put_le32(dir + 48, kmh_crc32c(dir, p - dir));
+    return true;
+}
+
+static bool kmh_validate_directory(XiangshanKmhState *s, uint8_t **out,
+                                   Error **errp)
+{
+    MachineState *ms = MACHINE(s);
+    uint8_t *dir = kmh_ram_ptr(s, KMH_DEVICE_STATE_BASE, KMH_DEVICE_STATE_SIZE, errp);
+    uint32_t total, expected, stored;
+    unsigned int sections = 1;
+#ifdef CONFIG_MY_VIRTIO
+    if (s->my_virtio_blk) {
+        sections = 3;
+    }
+#endif
+    if (!dir) return false;
+    if (get_le64(dir) != KMH_CPT_MAGIC || get_le32(dir + 8) != KMH_CPT_VERSION ||
+        get_le32(dir + 12) != KMH_CPT_HEADER_SIZE ||
+        get_le32(dir + 16) != KMH_CPT_PLATFORM ||
+        get_le32(dir + 20) != ms->smp.cpus || get_le64(dir + 32) != ms->ram_size) {
+        error_setg(errp, "checkpoint is not a portable Xiangshan v3 DRAM image");
+        return false;
+    }
+    total = get_le32(dir + 28);
+    if (total < KMH_CPT_HEADER_SIZE + get_le32(dir + 24) * KMH_CPT_ENTRY_SIZE || total > KMH_DEVICE_STATE_SIZE ||
+        get_le32(dir + 24) != sections) {
+        error_setg(errp, "invalid portable checkpoint directory size");
+        return false;
+    }
+    stored = get_le32(dir + 48);
+    put_le32(dir + 48, 0);
+    expected = kmh_crc32c(dir, total);
+    put_le32(dir + 48, stored);
+    if (stored != expected) {
+        error_setg(errp, "portable checkpoint directory checksum mismatch");
+        return false;
+    }
+    *out = dir;
+    return true;
+}
+
+static const uint8_t *find_section(uint8_t *dir, uint32_t type,
+                                   size_t *len, Error **errp)
+{
+    uint32_t count = get_le32(dir + 24), total = get_le32(dir + 28);
+    for (unsigned int i = 0; i < count; i++) {
+        uint8_t *e = dir + KMH_CPT_HEADER_SIZE + i * KMH_CPT_ENTRY_SIZE;
+        uint64_t off = get_le64(e + 8), n = get_le64(e + 16);
+        if (off > total || n > total - off) {
+            error_setg(errp, "portable checkpoint section is out of bounds");
+            return NULL;
+        }
+        if (get_le32(e) == type) {
+            if (get_le32(e + 24) != kmh_crc32c(dir + off, n)) {
+                error_setg(errp, "portable checkpoint section checksum mismatch");
+                return NULL;
+            }
+            *len = n;
+            return dir + off;
+        }
+    }
+    error_setg(errp, "portable checkpoint section %u is missing", type);
+    return NULL;
+}
+
+static bool native_operation_valid(XiangshanKmhState *s, const uint8_t *p)
+{
+    uint64_t addr = ldq_le_p(p), value = ldq_le_p(p + 8);
+    uint32_t hart = ldl_le_p(p + 16);
+    unsigned kind = lduw_le_p(p + 20), phase = lduw_le_p(p + 22);
+
+    if (phase > 1) {
+        return false;
+    }
+    if (hart != KMH_NATIVE_GLOBAL) {
+        if (hart >= 64 || !(kmh_cpt.active_hart_mask & (UINT64_C(1) << hart)) ||
+            (kind != KMH_NATIVE_MIREG && kind != KMH_NATIVE_SIREG)) {
+            return false;
+        }
+        return addr == 0x70 || addr == 0x72 ||
+               ((addr >= 0x80 && addr <= 0x86 && !(addr & 1)) ||
+                (addr >= 0xc0 && addr <= 0xc6 && !(addr & 1)));
+    }
+    uint64_t uart = 0x310b0000;
+    if (kind == KMH_NATIVE_MMIO32 && addr >= uart &&
+        addr <= uart + 7 * 4 && !((addr - uart) & 3) && value <= 255) {
+        return true;
+    }
+    for (unsigned level = 0; level < 2; level++) {
+        uint64_t base = (0x31100000 + level * 0x20000);
+        uint64_t off = addr - base;
+        if (kind == KMH_NATIVE_MMIO32 && value <= UINT32_MAX &&
+            !(off & 3) && (off == 0 ||
+            (off >= 4 && off <= 0x1000) ||
+            (off >= 0x1bc0 && off <= 0x1bcc) ||
+            off == 0x1cdc || off == 0x1edc ||
+            (off >= 0x3004 && off < 0x4000))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool kmh_validate_native(XiangshanKmhState *s, uint8_t *dir, Error **errp)
+{
+    size_t size;
+    const uint8_t *p = find_section(dir, KMH_NATIVE_SECTION, &size, errp);
+    uint64_t stage_size = ldq_le_p(dir + 160);
+    uint8_t *entry = kmh_ram_ptr(s, KMH_NATIVE_ENTRY, KMH_NATIVE_ENTRY_SIZE, errp);
+    uint8_t *work = kmh_ram_ptr(s, KMH_NATIVE_WORK, KMH_NATIVE_WORK_SIZE, errp);
+    uint64_t count, segments;
+
+    if (!p || !entry || !work) {
+        return false;
+    }
+    if (MACHINE(s)->ram_size < 512 * MiB ||
+        size < KMH_NATIVE_OPS_OFFSET || ldl_le_p(p) != KMH_NATIVE_MAGIC ||
+        ldq_le_p(dir + 128) != KMH_NATIVE_ENTRY ||
+        ldq_le_p(dir + 136) != KMH_NATIVE_ENTRY_SIZE ||
+        ldq_le_p(dir + 152) != KMH_NATIVE_WORK ||
+        !stage_size || stage_size > KMH_NATIVE_WORK_SIZE ||
+        ldl_le_p(dir + 168) != kmh_crc32c(work, stage_size) ||
+        ldl_le_p(dir + 172) != KMH_NATIVE_CPU_ABI ||
+        ldq_le_p(dir + 176) != KMH_DEVICE_STATE_BASE + (p - dir) ||
+        ldq_le_p(dir + 184) != size ||
+        ldq_le_p(dir + 144) != ldq_le_p(dir + 176) + KMH_NATIVE_BACKUP_OFFSET ||
+        memcmp(entry, kmh_native_entry, KMH_NATIVE_ENTRY_SIZE) ||
+        ldq_le_p(p + 8) != 0x310b0000) {
+        goto bad;
+    }
+    count = ldl_le_p(p + 4);
+    segments = ldl_le_p(p + 16);
+    if (KMH_NATIVE_OPS_OFFSET + count * KMH_NATIVE_OP_SIZE +
+        segments * KMH_NATIVE_SEGMENT_SIZE != size || segments != 1) {
+        goto bad;
+    }
+    for (unsigned i = 0; i < count; i++) {
+        if (!native_operation_valid(s, p + KMH_NATIVE_OPS_OFFSET + i * KMH_NATIVE_OP_SIZE)) {
+            goto bad;
+        }
+    }
+    const uint8_t *seg = p + KMH_NATIVE_OPS_OFFSET + count * KMH_NATIVE_OP_SIZE;
+    if (ldq_le_p(seg) != KMH_DRAM_BASE || ldq_le_p(seg + 8) != 0 ||
+        ldq_le_p(seg + 16) != MACHINE(s)->ram_size) {
+        goto bad;
+    }
+    const uint8_t *record = kmh_ram_ptr(s, kmh_cpt.cpu_state_base,
+                                       KMH_CPU_STATE_SIZE, errp);
+    if (!record || ldq_le_p(dir + 96) != kmh_cpt.cpu_state_base ||
+        ldq_le_p(dir + 72) != 1 || ldl_le_p(dir + 64) != 1 ||
+        ldq_le_p(record + CPU_MAGIC_OFF) != CPU_MAGIC ||
+        ldl_le_p(record + CPU_MISC_OFF) != KMH_NATIVE_CPU_ABI ||
+        ldl_le_p(record + CPU_MISC_OFF + 4) != 16 ||
+        ldq_le_p(record + CPU_MODE_OFF) > PRV_S) {
+        goto bad;
+    }
+    return true;
+bad:
+    error_setg(errp, "invalid native checkpoint entry, firmware or operations");
+    return false;
+}
+
+static bool kmh_restore_devices(XiangshanKmhState *s, uint8_t *dir, Error **errp)
+{
+#ifdef CONFIG_MY_VIRTIO
+    const uint8_t *virtio, *image;
+    size_t virtio_len, image_len;
+    uint64_t disk_size;
+    uint8_t sha[32];
+
+    if (!s->my_virtio_blk) return true;
+    virtio = find_section(dir, KMH_CPT_SECTION_VIRTIO_BLK, &virtio_len, errp);
+    image = find_section(dir, KMH_CPT_SECTION_BLK_IMAGE, &image_len, errp);
+    if (!virtio || !image || image_len != 48 || get_le32(image) != 0x31474d49U ||
+        my_virtio_blk_checkpoint_backing(&disk_size, sha) ||
+        disk_size != get_le64(image + 8) || memcmp(sha, image + 16, 32)) {
+        if (!*errp) error_setg(errp, "my-virtio-blk backing image mismatch");
+        return false;
+    }
+    if (my_virtio_blk_checkpoint_load(virtio, virtio_len)) {
+        error_setg(errp, "my-virtio-blk portable import failed");
+        return false;
+    }
+    return true;
+#else
+    return true;
+#endif
+}
+
+static bool kmh_uart_quiet(XiangshanKmhState *s)
+{
+    for (unsigned int n = 0; n < kmh_cpt.num_uart; n++) {
+        SerialState *u = &kmh_cpt.uart[n]->serial;
+
+        if (!fifo8_is_empty(&u->recv_fifo) ||
+            !fifo8_is_empty(&u->xmit_fifo) ||
+            (u->lsr & 0x61) != 0x60 || u->tsr_retry ||
+            (u->iir & 0xf) != 1 || u->timeout_ipending) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool kmh_quiesce(XiangshanKmhState *s, Error **errp)
+{
+    if (!kmh_uart_quiet(s)) {
+        error_setg(errp, "checkpoint busy: UART has pending I/O or interrupts");
+        return false;
+    }
+    info_report("checkpoint: CPU stopped at instruction boundary");
+#ifdef CONFIG_MY_VIRTIO
+    if (s->my_virtio_blk) {
+        for (unsigned int i = 0; i < 1024; i++) {
+            aio_bh_poll(qemu_get_aio_context());
+            if (!my_virtio_blk_checkpoint_inflight()) break;
+        }
+        if (my_virtio_blk_checkpoint_quiesce() || my_virtio_blk_checkpoint_inflight()) {
+            error_setg(errp, "checkpoint busy: my-virtio inflight != 0");
+            return false;
+        }
+        info_report("checkpoint: doorbells blocked; my-virtio inflight = 0");
+    }
+#endif
+    if (!kmh_aia_quiet(s)) {
+#ifdef CONFIG_MY_VIRTIO
+        if (s->my_virtio_blk) my_virtio_blk_checkpoint_resume();
+#endif
+        error_setg(errp, "checkpoint busy: APLIC/IMSIC pending interrupt");
+        return false;
+    }
+    info_report("checkpoint: APLIC pending = 0; IMSIC EIP = 0");
+    return true;
+}
+
+static bool kmh_zstd_save(XiangshanKmhState *s, const char *path, Error **errp)
+{
+    MachineState *ms = MACHINE(s);
+    uint8_t *ram = memory_region_get_ram_ptr(ms->ram);
+    g_autofree char *tmp = g_strdup_printf("%s.tmp", path);
+    g_autofree char *dirname = g_path_get_dirname(path);
+    FILE *fp = NULL;
+    ZSTD_CCtx *cctx = NULL;
+    void *out = NULL;
+    g_autofree uint8_t *chunk = NULL;
+    size_t out_size, pos = 0;
+    bool ok = false;
+    if (g_mkdir_with_parents(dirname, 0755) < 0) {
+        error_setg_errno(errp, errno, "cannot create checkpoint directory");
+        return false;
+    }
+    fp = fopen(tmp, "wb");
+    cctx = ZSTD_createCCtx();
+    out_size = ZSTD_CStreamOutSize();
+    out = g_malloc(out_size);
+    if (!fp || !cctx || ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 1)) ||
+        ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(cctx, ms->ram_size))) {
+        error_setg(errp, "failed to initialize portable checkpoint writer");
+        goto out;
+    }
+    chunk = g_malloc(64 * MiB);
+    while (pos < ms->ram_size) {
+        size_t n = MIN(ms->ram_size - pos, 64 * MiB);
+        uint8_t *source = ram + pos;
+        bool copied = false;
+        const uint64_t starts[] = { 0, KMH_STUB_BASE - KMH_DRAM_BASE };
+        const uint64_t sizes[] = { KMH_NATIVE_ENTRY_SIZE, KMH_NATIVE_WORK_SIZE };
+        const uint8_t *blobs[] = { kmh_native_entry, xiangshan_kmh_native_firmware };
+        const size_t lengths[] = { sizeof(kmh_native_entry), sizeof(xiangshan_kmh_native_firmware) };
+        for (unsigned int j = 0; j < ARRAY_SIZE(starts); j++) {
+            if (pos < starts[j] + sizes[j] && pos + n > starts[j]) {
+                if (!copied) { memcpy(chunk, source, n); source = chunk; copied = true; }
+                uint64_t lo = MAX(pos, starts[j]);
+                uint64_t hi = MIN(pos + n, starts[j] + sizes[j]);
+                memset(source + lo - pos, 0, hi - lo);
+                uint64_t blob_hi = MIN(hi, starts[j] + lengths[j]);
+                if (blob_hi > lo) memcpy(source + lo - pos, blobs[j] + lo - starts[j], blob_hi - lo);
+            }
+        }
+        ZSTD_inBuffer in = { source, n, 0 };
+        while (in.pos < in.size) {
+            ZSTD_outBuffer ob = { out, out_size, 0 };
+            size_t ret = ZSTD_compressStream2(cctx, &ob, &in, ZSTD_e_continue);
+            if (ZSTD_isError(ret) || (ob.pos && fwrite(out, 1, ob.pos, fp) != ob.pos)) {
+                error_setg(errp, "portable checkpoint compression/write failed");
+                goto out;
+            }
+        }
+        pos += n;
+    }
+    for (;;) {
+        ZSTD_inBuffer in = { NULL, 0, 0 };
+        ZSTD_outBuffer ob = { out, out_size, 0 };
+        size_t ret = ZSTD_compressStream2(cctx, &ob, &in, ZSTD_e_end);
+        if (ZSTD_isError(ret) || (ob.pos && fwrite(out, 1, ob.pos, fp) != ob.pos)) {
+            error_setg(errp, "failed to finish portable checkpoint");
+            goto out;
+        }
+        if (!ret) break;
+    }
+    if (fflush(fp) || fsync(fileno(fp)) || fclose(fp)) {
+        fp = NULL;
+        error_setg_errno(errp, errno, "failed to flush portable checkpoint");
+        goto out;
+    }
+    fp = NULL;
+    if (rename(tmp, path)) {
+        error_setg_errno(errp, errno, "failed to commit portable checkpoint");
+        goto out;
+    }
+    info_report("checkpoint: portable checkpoint committed: %s", path);
+    ok = true;
+out:
+    if (fp) fclose(fp);
+    if (!ok) unlink(tmp);
+    ZSTD_freeCCtx(cctx);
+    g_free(out);
+    return ok;
+}
+
+bool xiangshan_kmh_checkpoint_is_zstd(const char *path)
+{
+    uint8_t magic[4];
+    FILE *fp = fopen(path, "rb");
+    bool match = fp && fread(magic, 1, 4, fp) == 4 &&
+                 get_le32(magic) == ZSTD_MAGICNUMBER;
+    if (fp) fclose(fp);
+    return match;
+}
+
+static bool kmh_zstd_load(XiangshanKmhState *s, const char *path, Error **errp)
+{
+    MachineState *ms = MACHINE(s);
+    uint8_t *ram = memory_region_get_ram_ptr(ms->ram);
+    FILE *fp = fopen(path, "rb");
+    if (fp && !xiangshan_kmh_checkpoint_is_zstd(path)) {
+        bool ok = fread(ram, 1, ms->ram_size, fp) == ms->ram_size &&
+                  fgetc(fp) == EOF;
+        fclose(fp);
+        if (!ok) error_setg(errp, "raw checkpoint DRAM size mismatch");
+        return ok;
+    }
+    ZSTD_DCtx *dctx = ZSTD_createDCtx();
+    size_t is = ZSTD_DStreamInSize(), os = ZSTD_DStreamOutSize(), pos = 0;
+    uint8_t *ib = g_malloc(is), *ob = g_malloc(os);
+    bool done = false, ok = false;
+    if (!fp || !dctx) {
+        error_setg_errno(errp, errno, "cannot open portable checkpoint '%s'", path);
+        goto out;
+    }
+    while (!done) {
+        size_t nr = fread(ib, 1, is, fp);
+        ZSTD_inBuffer in = { ib, nr, 0 };
+        if (!nr) {
+            error_setg(errp, "truncated portable checkpoint");
+            goto out;
+        }
+        while (in.pos < in.size) {
+            ZSTD_outBuffer output = { ob, os, 0 };
+            size_t ret = ZSTD_decompressStream(dctx, &output, &in);
+            if (ZSTD_isError(ret) || output.pos > ms->ram_size - pos) {
+                error_setg(errp, "invalid portable checkpoint stream");
+                goto out;
+            }
+            memcpy(ram + pos, ob, output.pos);
+            pos += output.pos;
+            if (!ret) {
+                done = true;
+                if (in.pos != in.size) {
+                    error_setg(errp, "portable checkpoint has trailing frames");
+                    goto out;
+                }
+            }
+        }
+    }
+    if (pos != ms->ram_size || fgetc(fp) != EOF) {
+        error_setg(errp, "portable checkpoint DRAM size mismatch");
+        goto out;
+    }
+    ok = true;
+out:
+    if (fp) fclose(fp);
+    ZSTD_freeDCtx(dctx);
+    g_free(ib);
+    g_free(ob);
+    return ok;
+}
+
+bool xiangshan_kmh_checkpoint_save(XiangshanKmhState *s, const char *path,
+                                   Error **errp)
+{
+    bool ok;
+    if (kvm_enabled() || !path || !*path) {
+        error_setg(errp, "portable checkpoint requires TCG and a path");
+        return false;
+    }
+    if (MACHINE(s)->ram_size < 512 * MiB) {
+        error_setg(errp, "native checkpoint requires at least 512 MiB RAM");
+        return false;
+    }
+    if (kmh_cpt.saving) {
+        error_setg(errp, "checkpoint save already in progress");
+        return false;
+    }
+    kmh_cpt.saving = true;
+    ok = kmh_quiesce(s, errp) && kmh_cpu_save(s, errp) &&
+         kmh_prepare_directory(s, errp) && kmh_zstd_save(s, path, errp);
+#ifdef CONFIG_MY_VIRTIO
+    if (s->my_virtio_blk) my_virtio_blk_checkpoint_resume();
+#endif
+    kmh_cpt.saving = false;
+    return ok;
+}
+
+bool xiangshan_kmh_checkpoint_load(XiangshanKmhState *s, const char *path,
+                                   Error **errp)
+{
+    FILE *fp;
+    if (kvm_enabled() || MACHINE(s)->smp.cpus != 1) {
+        error_setg(errp, "portable checkpoint restore requires TCG and -smp 1");
+        return false;
+    }
+    fp = fopen(path, "rb");
+    if (!fp) {
+        error_setg_errno(errp, errno, "cannot open checkpoint '%s'", path);
+        return false;
+    }
+    fclose(fp);
+    g_free(kmh_cpt.restore_path);
+    kmh_cpt.restore_path = g_strdup(path);
+    kmh_cpt.machine = s;
+    kmh_cpt.restore_pending = true;
+    kmh_cpt.restored = false;
+    return true;
+}
+
+static void kmh_restore_before_start(void *opaque, bool running, RunState state)
+{
+    XiangshanKmhState *s = opaque;
+    RISCVCPU *cpu;
+    uint8_t *dir;
+    Error *err = NULL;
+    if (!running || kmh_cpt.machine != s || !kmh_cpt.restore_pending || kmh_cpt.restored) return;
+    if (!kmh_zstd_load(s, kmh_cpt.restore_path, &err) ||
+        !kmh_validate_directory(s, &dir, &err) ||
+        !kmh_validate_native(s, dir, &err) || !kmh_restore_devices(s, dir, &err)) {
+        error_report_err(err);
+        exit(EXIT_FAILURE);
+    }
+    cpu = RISCV_CPU(cpu_by_arch_id(0));
+    CPU(cpu)->halted = false;
+    CPU(cpu)->exception_index = -1;
+    cpu->env.pc = KMH_DRAM_BASE;
+    cpu->env.profiling_insns = get_le64(dir + 40);
+    s->checkpoint_next = cpu->env.profiling_insns + s->checkpoint_interval;
+    cpu->env.priv = PRV_M;
+    cpu->env.virt_enabled = false;
+    /* Keep reset-only WARL fields (notably RV64 SXL/UXL) while the stub
+     * writes the portable mstatus image. */
+    /* xl is a translator cache field, not a guest CSR restored by the stub. */
+    cpu->env.xl = riscv_cpu_mxl(&cpu->env);
+    cpu->env.load_res = -1;
+    cpu_resume(CPU(cpu));
+    tlb_flush(CPU(cpu));
+    kmh_cpt.native_pending = true;
+    kmh_cpt.restored = true;
+    kmh_cpt.restore_pending = false;
+    info_report("checkpoint: virtio imported; CPU/platform restored by embedded native firmware");
+}
+
+static void kmh_save_bh(void *opaque)
+{
+    XiangshanKmhState *s = opaque;
+    g_autofree char *path = g_steal_pointer(&kmh_cpt.save_path);
+    Error *err = NULL;
+    bool ok;
+    kmh_cpt.save_bh_scheduled = false;
+    kmh_cpt.save_pending = false;
+    ok = xiangshan_kmh_checkpoint_save(s, path, &err);
+    if (!ok) error_report_err(err);
+    if (ok && s->checkpoint_exit) qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+    else vm_start();
+}
+
+static void kmh_vm_state_change(void *opaque, bool running, RunState state)
+{
+    if (running || state != RUN_STATE_SAVE_VM || !kmh_cpt.save_pending ||
+        kmh_cpt.save_bh_scheduled) return;
+    kmh_cpt.save_bh_scheduled = true;
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), kmh_save_bh, opaque);
+}
+
+static bool kmh_schedule_save(XiangshanKmhState *s, const char *path)
+{
+    if (kmh_cpt.saving || kmh_cpt.save_pending || !path || !*path) return false;
+    g_free(kmh_cpt.save_path);
+    kmh_cpt.save_path = g_strdup(path);
+    kmh_cpt.save_pending = true;
+    vm_stop(RUN_STATE_SAVE_VM);
+    return true;
+}
+
+void xiangshan_kmh_checkpoint_machine_done(Notifier *notifier, void *data)
+{
+    XiangshanKmhState *s = kmh_cpt.machine;
+    kmh_cpt.vmstate_handler = qemu_add_vm_change_state_handler_prio_full(
+        kmh_vm_state_change, kmh_restore_before_start, NULL, s, INT_MIN);
+}
+
+bool xiangshan_kmh_checkpoint_marker(CPURISCVState *env)
+{
+    XiangshanKmhState *s = kmh_cpt.machine;
+    if (!s || !s->checkpoint_marker || !s->checkpoint_path || kmh_cpt.saving) return false;
+    env->pc += 4;
+    if (!kmh_schedule_save(s, s->checkpoint_path)) {
+        env->pc -= 4;
+        return false;
+    }
+    return true;
+}
+
+static bool xiangshan_kmh_checkpoint_marker_cpu(RISCVCPU *cpu) { return xiangshan_kmh_checkpoint_marker(&cpu->env); }
+static bool xiangshan_kmh_checkpoint_interval_cpu(RISCVCPU *cpu, target_ulong pc) { return xiangshan_kmh_checkpoint_interval(&cpu->env, pc); }
+
+bool xiangshan_kmh_checkpoint_interval(CPURISCVState *env, target_ulong pc)
+{
+    XiangshanKmhState *s = kmh_cpt.machine;
+    CPUState *cpu = env_cpu(env);
+    g_autofree char *path = NULL;
+    if (kmh_cpt.native_pending) {
+        if ((pc >= KMH_NATIVE_WORK && pc < KMH_NATIVE_WORK + KMH_NATIVE_WORK_SIZE) ||
+            (pc >= KMH_NATIVE_ENTRY && pc < KMH_NATIVE_ENTRY + KMH_NATIVE_ENTRY_SIZE)) {
+            return false;
+        }
+        /* Statistics only. Never repair guest CSRs or interrupt state. */
+        uint8_t *record = kmh_ram_ptr(s, kmh_cpt.cpu_state_base,
+                                     KMH_CPU_STATE_SIZE, &error_abort);
+        env->profiling_insns = get_le64(record + CPU_MISC_OFF + 32);
+        kmh_cpt.native_pending = false;
+        info_report("checkpoint: native firmware returned; no host CSR/device fixups");
+        return false;
+    }
+    if (!s || !s->checkpoint_interval || !s->checkpoint_path || cpu->cpu_index != 0 ||
+        env->profiling_insns < s->checkpoint_next || kmh_cpt.saving ||
+        kmh_cpt.restore_pending) return false;
+    env->pc = pc;
+    path = s->checkpoint_exit ? g_strdup(s->checkpoint_path) :
+        g_strdup_printf("%s.%" PRIu64 ".zst", s->checkpoint_path, env->profiling_insns);
+    s->checkpoint_next += s->checkpoint_interval;
+    return kmh_schedule_save(s, path);
+}
+
+bool xiangshan_kmh_checkpoint_interval_enabled(void)
+{
+    return kmh_cpt.interval_enabled;
+}
+
+void xiangshan_kmh_checkpoint_init(XiangshanKmhState *s)
+{
+    memset(&kmh_cpt, 0, sizeof(kmh_cpt));
+    kmh_cpt.machine = s;
+    kmh_cpt.interval_enabled = s->checkpoint_interval != 0;
+    kmh_cpt.cpu = RISCV_CPU(cpu_by_arch_id(0));
+    kmh_cpt.mtimer = s->soc.mtimer;
+    kmh_cpt.num_aplic = 0;
+    if (s->soc.aplic_m) kmh_cpt.aplic[kmh_cpt.num_aplic++] = s->soc.aplic_m;
+    if (s->soc.aplic_s) kmh_cpt.aplic[kmh_cpt.num_aplic++] = s->soc.aplic_s;
+    kmh_cpt.num_imsic = 0;
+    for (unsigned int h = 0; h < MACHINE(s)->smp.cpus; h++) {
+        if (s->soc.imsic_m[h]) kmh_cpt.imsic[kmh_cpt.num_imsic++] = s->soc.imsic_m[h];
+        if (s->soc.imsic_s[h]) kmh_cpt.imsic[kmh_cpt.num_imsic++] = s->soc.imsic_s[h];
+    }
+    kmh_cpt.num_uart = s->soc.uart0 ? 1 : 0;
+    if (s->soc.uart0) kmh_cpt.uart[0] = s->soc.uart0;
+    kmh_cpt.active_hart_mask = 1;
+    kmh_cpt.active_hart_count = 1;
+    kmh_cpt.trigger_hartid = 0;
+    kmh_cpt.cpu_state_base = KMH_DRAM_BASE + MACHINE(s)->ram_size - KMH_CPU_RESERVE_SIZE;
+    RISCVCPU *cpu = kmh_cpt.cpu;
+    cpu->checkpoint_opaque = s;
+    cpu->checkpoint_marker = xiangshan_kmh_checkpoint_marker_cpu;
+    cpu->checkpoint_count = s->checkpoint_interval != 0;
+    cpu->checkpoint_interval = xiangshan_kmh_checkpoint_interval_cpu;
+}

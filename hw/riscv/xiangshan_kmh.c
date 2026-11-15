@@ -433,7 +433,8 @@ static void xiangshan_kmh_dw_pcie_init(XiangshanKmhSoCState *s)
     }
 }
 
-static DeviceState *xiangshan_kmh_create_aia(uint32_t num_harts,
+static DeviceState *xiangshan_kmh_create_aia(XiangshanKmhSoCState *soc,
+                                             uint32_t num_harts,
                                              bool kvm_m_mode)
 {
     int i;
@@ -446,7 +447,7 @@ static DeviceState *xiangshan_kmh_create_aia(uint32_t num_harts,
         /* M-level IMSICs */
         addr = memmap[XIANGSHAN_KMH_IMSIC_M].base;
         for (i = 0; i < num_harts; i++) {
-            riscv_imsic_create(addr + i * IMSIC_HART_SIZE(0), i, true,
+            soc->imsic_m[i] = riscv_imsic_create(addr + i * IMSIC_HART_SIZE(0), i, true,
                                1, XIANGSHAN_KMH_IMSIC_NUM_IDS);
 #ifdef CONFIG_KVM_M_MODE
             if (kvm_m_mode) {
@@ -459,7 +460,7 @@ static DeviceState *xiangshan_kmh_create_aia(uint32_t num_harts,
     /* S-level IMSICs */
     addr = memmap[XIANGSHAN_KMH_IMSIC_S].base;
     for (i = 0; i < num_harts; i++) {
-        riscv_imsic_create(addr +
+        soc->imsic_s[i] = riscv_imsic_create(addr +
                            i * IMSIC_HART_SIZE(XIANGSHAN_KMH_IMSIC_GUEST_BITS),
                            i, false, 1 + XIANGSHAN_KMH_IMSIC_NUM_GUESTS,
                            XIANGSHAN_KMH_IMSIC_NUM_IDS);
@@ -483,6 +484,8 @@ static DeviceState *xiangshan_kmh_create_aia(uint32_t num_harts,
         riscv_aplic_set_kvm_msicfgaddr(RISCV_APLIC(aplic_s), addr);
     }
 
+    soc->aplic_m = aplic_m;
+    soc->aplic_s = aplic_s;
     return kvm_enabled() && !kvm_m_mode ? aplic_s : aplic_m;
 }
 
@@ -531,7 +534,7 @@ static void xiangshan_kmh_soc_realize(DeviceState *dev, Error **errp)
     }
 
     /* AIA */
-    s->irqchip = xiangshan_kmh_create_aia(num_harts, kvm_m_mode);
+    s->irqchip = xiangshan_kmh_create_aia(s, num_harts, kvm_m_mode);
     if (kvm_enabled() && riscv_is_kvm_aia_aplic_imsic(true)) {
         kvm_riscv_aia_create(ms, IMSIC_MMIO_GROUP_MIN_SHIFT,
                              XIANGSHAN_KMH_APLIC_NUM_SOURCES,
@@ -542,7 +545,7 @@ static void xiangshan_kmh_soc_realize(DeviceState *dev, Error **errp)
     }
 
     /* UART */
-    serial_mm_init(system_memory, memmap[XIANGSHAN_KMH_UART0].base, 2,
+    s->uart0 = serial_mm_init(system_memory, memmap[XIANGSHAN_KMH_UART0].base, 2,
                    qdev_get_gpio_in(s->irqchip, XIANGSHAN_KMH_UART0_IRQ),
                    115200, serial_hd(0), DEVICE_LITTLE_ENDIAN);
 
@@ -569,7 +572,7 @@ static void xiangshan_kmh_soc_realize(DeviceState *dev, Error **errp)
 #ifdef CONFIG_KVM_M_MODE
         mtimer =
 #endif
-        riscv_aclint_mtimer_create(
+        s->mtimer = riscv_aclint_mtimer_create(
             memmap[XIANGSHAN_KMH_CLINT].base + RISCV_ACLINT_SWI_SIZE,
             RISCV_ACLINT_DEFAULT_MTIMER_SIZE,
             0, num_harts, RISCV_ACLINT_DEFAULT_MTIMECMP,
@@ -898,6 +901,22 @@ static void xiangshan_kmh_fdt_ensure_reserved_memory(void *fdt)
     qemu_fdt_setprop_cell(fdt, "/reserved-memory", "#address-cells", 2);
     qemu_fdt_setprop_cell(fdt, "/reserved-memory", "#size-cells", 2);
     qemu_fdt_setprop(fdt, "/reserved-memory", "ranges", NULL, 0);
+}
+
+static void xiangshan_kmh_fdt_add_checkpoint_reserved(XiangshanKmhState *s)
+{
+    MachineState *ms = MACHINE(s);
+    g_autofree char *name = g_strdup_printf("/reserved-memory/kmh-checkpoint@%" PRIx64, (uint64_t)XIANGSHAN_KMH_CPT_DEVICE_BASE);
+    if (!ms->fdt) return;
+    xiangshan_kmh_fdt_ensure_reserved_memory(ms->fdt);
+    xiangshan_kmh_fdt_add_reg_node(ms->fdt, name, XIANGSHAN_KMH_CPT_DEVICE_BASE, XIANGSHAN_KMH_CPT_DEVICE_SIZE, "bosc,kmh-checkpoint-state", "okay");
+    qemu_fdt_setprop(ms->fdt, name, "no-map", NULL, 0);
+    xiangshan_kmh_fdt_add_reg_node(ms->fdt, "/reserved-memory/kmh-checkpoint-cpu", 0x80000000ULL + ms->ram_size - XIANGSHAN_KMH_CPT_CPU_SIZE, XIANGSHAN_KMH_CPT_CPU_SIZE, "bosc,kmh-checkpoint-cpu-state", "okay");
+    qemu_fdt_setprop(ms->fdt, "/reserved-memory/kmh-checkpoint-cpu", "no-map", NULL, 0);
+    xiangshan_kmh_fdt_add_reg_node(ms->fdt, "/reserved-memory/kmh-checkpoint-work",
+                                 XIANGSHAN_KMH_CPT_STUB_BASE, 0x100000,
+                                 "bosc,kmh-checkpoint-work", "okay");
+    qemu_fdt_setprop(ms->fdt, "/reserved-memory/kmh-checkpoint-work", "no-map", NULL, 0);
 }
 
 static void xiangshan_kmh_fdt_add_acpi_handoff(XiangshanKmhState *s)
@@ -1802,6 +1821,37 @@ static void xiangshan_kmh_machine_init(MachineState *machine)
                                 memmap[XIANGSHAN_KMH_DRAM].base,
                                 machine->ram);
 
+    xiangshan_kmh_checkpoint_init(s);
+    s->checkpoint_machine_done.notify = xiangshan_kmh_checkpoint_machine_done;
+    qemu_add_machine_init_done_notifier(&s->checkpoint_machine_done);
+    if ((s->checkpoint_load || s->checkpoint_path || s->checkpoint_interval) &&
+        (kvm_enabled() || machine->smp.cpus != 1)) {
+        error_report("xiangshan-kunminghu checkpointing requires TCG and -smp 1");
+        exit(1);
+    }
+
+    if (s->checkpoint_stub && *s->checkpoint_stub) {
+        error_report("xiangshan-kunminghu v3 checkpoints are self-contained; remove checkpoint-stub");
+        exit(1);
+    }
+
+    if (machine->firmware && xiangshan_kmh_checkpoint_is_zstd(machine->firmware)) {
+        if (s->checkpoint_load) {
+            error_report("use either -bios checkpoint.zst or checkpoint-load");
+            exit(1);
+        }
+        s->checkpoint_load = g_strdup(machine->firmware);
+        g_free(machine->firmware);
+        machine->firmware = g_strdup("none");
+    }
+    if (s->checkpoint_load) {
+        Error *local_err = NULL;
+        if (!xiangshan_kmh_checkpoint_load(s, s->checkpoint_load, &local_err)) {
+            error_report_err(local_err);
+            exit(1);
+        }
+    }
+
     generate_dtb = xiangshan_kmh_should_generate_dtb(s);
     if (machine->dtb && (s->generated_dtb == ON_OFF_AUTO_ON ||
                          s->autotest_dtb)) {
@@ -1829,6 +1879,10 @@ static void xiangshan_kmh_machine_init(MachineState *machine)
             exit(1);
         }
         s->fdt_size = fdt_size;
+    }
+
+    if (machine->fdt && (s->checkpoint_path || s->checkpoint_load || s->checkpoint_interval)) {
+        xiangshan_kmh_fdt_add_checkpoint_reserved(s);
     }
 
     if (kvm_enabled() && !machine->fdt) {
@@ -2521,7 +2575,24 @@ static void xiangshan_kmh_machine_instance_init(Object *obj)
     s->autotest_rootfs_size = XIANGSHAN_KMH_AUTOTEST_ROOTFS_SIZE;
     s->autotest_workload_size = XIANGSHAN_KMH_AUTOTEST_WORKLOAD_SIZE;
     s->autotest_trigger_size = XIANGSHAN_KMH_AUTOTEST_TRIGGER_SIZE;
+    s->checkpoint_path = NULL;
+    s->checkpoint_load = NULL;
+    s->checkpoint_stub = NULL;
+    s->checkpoint_interval = 0;
+    s->checkpoint_next = 0;
+    s->checkpoint_exit = true;
+    s->checkpoint_marker = true;
 }
+
+static bool xiangshan_kmh_get_checkpoint_exit(Object *obj, Error **errp) { return XIANGSHAN_KMH_MACHINE(obj)->checkpoint_exit; }
+static void xiangshan_kmh_set_checkpoint_exit(Object *obj, bool value, Error **errp) { XIANGSHAN_KMH_MACHINE(obj)->checkpoint_exit = value; }
+static bool xiangshan_kmh_get_checkpoint_marker(Object *obj, Error **errp) { return XIANGSHAN_KMH_MACHINE(obj)->checkpoint_marker; }
+static void xiangshan_kmh_set_checkpoint_marker(Object *obj, bool value, Error **errp) { XIANGSHAN_KMH_MACHINE(obj)->checkpoint_marker = value; }
+static void xiangshan_kmh_checkpoint_path_set(Object *obj, const char *value, Error **errp) { XiangshanKmhState *s = XIANGSHAN_KMH_MACHINE(obj); g_free(s->checkpoint_path); s->checkpoint_path = g_strdup(value); }
+static void xiangshan_kmh_checkpoint_load_set(Object *obj, const char *value, Error **errp) { XiangshanKmhState *s = XIANGSHAN_KMH_MACHINE(obj); g_free(s->checkpoint_load); s->checkpoint_load = g_strdup(value); }
+static void xiangshan_kmh_checkpoint_stub_set(Object *obj, const char *value, Error **errp) { XiangshanKmhState *s = XIANGSHAN_KMH_MACHINE(obj); g_free(s->checkpoint_stub); s->checkpoint_stub = g_strdup(value); }
+static void xiangshan_kmh_checkpoint_interval_set(Object *obj, const char *value, Error **errp) { char *end; uint64_t v = g_ascii_strtoull(value, &end, 0); if (*value == 0 || *end != 0) { error_setg(errp, "checkpoint-interval must be an integer"); return; } XIANGSHAN_KMH_MACHINE(obj)->checkpoint_interval = v; XIANGSHAN_KMH_MACHINE(obj)->checkpoint_next = v; }
+static bool xiangshan_kmh_machine_checkpoint_save(MachineState *ms, const char *path, Error **errp) { return xiangshan_kmh_checkpoint_save(XIANGSHAN_KMH_MACHINE(ms), path, errp); }
 
 static void xiangshan_kmh_machine_class_init(ObjectClass *klass, const void *data)
 {
@@ -2540,6 +2611,13 @@ static void xiangshan_kmh_machine_class_init(ObjectClass *klass, const void *dat
     mc->default_cpu_type = TYPE_RISCV_CPU_XIANGSHAN_KMH;
     mc->valid_cpu_types = valid_cpu_types;
     mc->default_ram_id = "xiangshan.kunminghu.ram";
+    mc->checkpoint_save = xiangshan_kmh_machine_checkpoint_save;
+    object_class_property_add_str(klass, "checkpoint-path", NULL, xiangshan_kmh_checkpoint_path_set);
+    object_class_property_add_str(klass, "checkpoint-load", NULL, xiangshan_kmh_checkpoint_load_set);
+    object_class_property_add_str(klass, "checkpoint-stub", NULL, xiangshan_kmh_checkpoint_stub_set);
+    object_class_property_add_str(klass, "checkpoint-interval", NULL, xiangshan_kmh_checkpoint_interval_set);
+    object_class_property_add_bool(klass, "checkpoint-exit", xiangshan_kmh_get_checkpoint_exit, xiangshan_kmh_set_checkpoint_exit);
+    object_class_property_add_bool(klass, "checkpoint-marker", xiangshan_kmh_get_checkpoint_marker, xiangshan_kmh_set_checkpoint_marker);
     mc->get_hotplug_handler = xiangshan_kmh_get_hotplug_handler;
     hc->plug = xiangshan_kmh_device_plug_cb;
 #ifdef CONFIG_VFIO_PLATFORM

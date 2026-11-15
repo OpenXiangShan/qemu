@@ -20,8 +20,9 @@ riscv_ss.add(when: 'CONFIG_KMH_BOSC_SOC',
              if_true: files('kmh_bosc_soc.c', 'kmh_bosc_checkpoint.c'))
 if zstd.found()
   riscv_ss.add(when: 'CONFIG_KMH_BOSC_SOC', if_true: zstd)
+  riscv_ss.add(when: 'CONFIG_XIANGSHAN_KUNMINGHU', if_true: zstd)
 endif
-riscv_ss.add(when: 'CONFIG_XIANGSHAN_KUNMINGHU', if_true: files('xiangshan_kmh.c'))
+riscv_ss.add(when: 'CONFIG_XIANGSHAN_KUNMINGHU', if_true: files('xiangshan_kmh.c', 'xiangshan_kmh_checkpoint.c'))
 riscv_ss.add(when: 'CONFIG_QEMU_TO_IOSYSTEM',
              if_true: files('qemu_to_iosystem.c'))
 riscv_ss.add(when: 'CONFIG_XIANGSHAN_KUNMINGHU_COSIM',

@@ -9,8 +9,11 @@
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 #include "virtio_wrapper.h"
+#include "virtio_checkpoint.h"
 #include "virtio_backend.h"
 #include "hw/misc/my_virtio.h"
+#include <sys/stat.h>
+#include <fcntl.h>
 #ifdef CONFIG_LIBQEMU
 #include "system/system.h"
 #endif
@@ -47,6 +50,8 @@ struct MyVirtioStateBlk {
 
 #define TYPE_MY_VIRTIO_BLK "my-virtio-blk"
 OBJECT_DECLARE_SIMPLE_TYPE(MyVirtioStateBlk, MY_VIRTIO_BLK)
+
+static MyVirtioStateBlk *my_blk_instance;
 
 static void my_blk_rw_bh(void *opaque)
 {
@@ -193,6 +198,7 @@ void my_virtio_blk_create(hwaddr start, hwaddr size, qemu_irq irq,
     s->endpoint_id = dma ? dma->endpoint_id : 0;
 
     sysbus_realize_and_unref(SYS_BUS_DEVICE(s), &error_fatal);
+    my_blk_instance = s;
     sysbus_mmio_map(SYS_BUS_DEVICE(s), 0, start);
     //sysbus_create_simple("my-virtio", start, 0);
 
@@ -276,6 +282,63 @@ static void my_virtio_blk_unrealize(DeviceState *dev)
     }
 #endif
     my_virtio_blk_release(s);
+    if (my_blk_instance == s) {
+        my_blk_instance = NULL;
+    }
+}
+
+size_t my_virtio_blk_checkpoint_size(void)
+{
+    return my_blk_instance ? virtio_checkpoint_size(my_blk_instance->handle) : 0;
+}
+
+int my_virtio_blk_checkpoint_save(void *buf, size_t len)
+{
+    return my_blk_instance ? virtio_checkpoint_save(my_blk_instance->handle, buf, len) : VIRTIO_CHECKPOINT_EINVALID;
+}
+
+int my_virtio_blk_checkpoint_load(const void *buf, size_t len)
+{
+    return my_blk_instance ? virtio_checkpoint_load(my_blk_instance->handle, buf, len) : VIRTIO_CHECKPOINT_EINVALID;
+}
+
+int my_virtio_blk_checkpoint_inflight(void)
+{
+    return my_blk_instance ? virtio_checkpoint_inflight(my_blk_instance->handle) : 1;
+}
+
+int my_virtio_blk_checkpoint_quiesce(void)
+{
+    return my_blk_instance ? virtio_checkpoint_quiesce(my_blk_instance->handle) : VIRTIO_CHECKPOINT_EINVALID;
+}
+
+int my_virtio_blk_checkpoint_resume(void)
+{
+    return my_blk_instance ? virtio_checkpoint_resume(my_blk_instance->handle) : VIRTIO_CHECKPOINT_EINVALID;
+}
+
+int my_virtio_blk_checkpoint_backing(uint64_t *bytes, uint8_t sha256[32])
+{
+    g_autoptr(GChecksum) sum = NULL;
+    uint8_t buf[1 << 20];
+    gsize digest_len = 32;
+    struct stat st;
+    int fd;
+    if (!my_blk_instance || !bytes || !sha256 || stat(my_blk_instance->image_path, &st) < 0) return -errno;
+    fd = open(my_blk_instance->image_path, O_RDWR | O_BINARY);
+    if (fd < 0) return -errno;
+    if (fsync(fd) < 0) { int ret = -errno; close(fd); return ret; }
+    sum = g_checksum_new(G_CHECKSUM_SHA256);
+    for (;;) {
+        ssize_t nr = read(fd, buf, sizeof(buf));
+        if (nr < 0) { int ret = -errno; close(fd); return ret; }
+        if (!nr) break;
+        g_checksum_update(sum, buf, nr);
+    }
+    close(fd);
+    g_checksum_get_digest(sum, sha256, &digest_len);
+    *bytes = st.st_size;
+    return digest_len == 32 ? 0 : -EINVAL;
 }
 
 static const Property my_virtio_blk_properties[] = {

@@ -11,9 +11,11 @@
 #define HW_XIANGSHAN_KMH_H
 
 #include "hw/boards.h"
+#include "hw/char/serial-mm.h"
 #include "hw/riscv/riscv_hart.h"
 #include "hw/pci-host/designware.h"
 #include "qemu/units.h"
+#include "hw/riscv/xiangshan_kmh_checkpoint.h"
 
 
 #define XIANGSHAN_KMH_MAX_CPUS 16
@@ -66,6 +68,12 @@ typedef struct XiangshanKmhSoCState {
     /*< public >*/
     RISCVHartArrayState cpus;
     DeviceState *irqchip;
+    DeviceState *aplic_m;
+    DeviceState *aplic_s;
+    DeviceState *imsic_m[XIANGSHAN_KMH_MAX_CPUS];
+    DeviceState *imsic_s[XIANGSHAN_KMH_MAX_CPUS];
+    DeviceState *mtimer;
+    SerialMM *uart0;
 #ifdef CONFIG_KVM_M_MODE
     bool kvm_m_mode;
 #endif
@@ -188,6 +196,14 @@ typedef struct XiangshanKmhState {
     uint64_t autotest_workload_size;
     uint64_t autotest_trigger_size;
     int fdt_size;
+    char *checkpoint_path;
+    char *checkpoint_load;
+    char *checkpoint_stub;
+    uint64_t checkpoint_interval;
+    uint64_t checkpoint_next;
+    bool checkpoint_exit;
+    bool checkpoint_marker;
+    Notifier checkpoint_machine_done;
 } XiangshanKmhState;
 
 #define TYPE_XIANGSHAN_KMH_MACHINE MACHINE_TYPE_NAME("xiangshan-kunminghu")

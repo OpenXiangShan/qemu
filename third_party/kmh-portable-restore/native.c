@@ -3,6 +3,10 @@
 #include <stdint.h>
 #include "native-abi.h"
 
+#ifndef KMH_NATIVE_CLINT
+#define KMH_NATIVE_CLINT 0x19000000ULL
+#endif
+
 static volatile uint64_t arrived;
 static volatile uint64_t configured;
 static volatile uint64_t ready;
@@ -112,8 +116,8 @@ void kmh_native_main(unsigned hart)
     }
     __asm__ volatile("fence.i" ::: "memory");
     operations(native, hart, 0);
-    *(volatile uint64_t *)(0x19004000ULL + hart * 8) = u64(record, 0xecdd0);
-    *(volatile uint32_t *)(0x19000000ULL + hart * 4) = u32(record, 0xecdf8);
+    *(volatile uint64_t *)((KMH_NATIVE_CLINT + 0x4000) + hart * 8) = u64(record, 0xecdd0);
+    *(volatile uint32_t *)(KMH_NATIVE_CLINT + hart * 4) = u32(record, 0xecdf8);
     fence();
     __atomic_fetch_or(&configured, bit, __ATOMIC_RELEASE);
     if (hart == leader) {
@@ -122,7 +126,7 @@ void kmh_native_main(unsigned hart)
         puts_uart(u64(native, 8), "KMH_NATIVE_PLATFORM_RESTORED\r\n");
         operations(native, KMH_NATIVE_GLOBAL, 1);
         /* Restore the shared clock exactly once, after all compare registers. */
-        *(volatile uint64_t *)0x1900bff8ULL = u64(record, 0xecdc8);
+        *(volatile uint64_t *)(KMH_NATIVE_CLINT + 0xbff8) = u64(record, 0xecdc8);
         fence();
         __atomic_store_n(&release, 1, __ATOMIC_RELEASE);
     } else {
