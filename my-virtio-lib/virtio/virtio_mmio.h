@@ -191,6 +191,7 @@ struct virtio_mmio_dev {
 	struct libvirtio_ops *ops;
 	struct virtio_mmio_queue_state queues[VMM_VIRTIO_MMIO_MAX_VQ];
 	bool modern;
+	bool checkpoint_blocked;
 	bool packed_supported;
 	virtio_handle_t iommu;
 	uint32_t endpoint_id;

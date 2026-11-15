@@ -8,6 +8,7 @@
 #include "virtio_ring.h"
 #include "utils.h"
 #include "fifo.h"
+#include "virtio_checkpoint.h"
 
 /**
  * Copyright (c) 2013 Anup Patel.
@@ -77,6 +78,172 @@ struct virtio_blk_dev {
 
 	struct fifo *req_process;
 };
+
+#define VIRTIO_BLK_CPT_MAGIC 0x324b4c42U /* BLK2 */
+#define VIRTIO_BLK_CPT_SIZE  0x500U
+#define VIRTIO_BLK_CPT_QUEUE 0x080U
+#define VIRTIO_BLK_CPT_PACKED 0x100U
+
+static void blk_put_config(uint8_t *p, const struct virtio_blk_config *c)
+{
+    my_cpt_put_le64(p + 0x00, c->capacity);
+    my_cpt_put_le32(p + 0x08, c->size_max);
+    my_cpt_put_le32(p + 0x0c, c->seg_max);
+    my_cpt_put_le16(p + 0x10, c->geometry.cylinders);
+    p[0x12] = c->geometry.heads;
+    p[0x13] = c->geometry.sectors;
+    my_cpt_put_le32(p + 0x14, c->blk_size);
+    p[0x18] = c->physical_block_exp;
+    p[0x19] = c->alignment_offset;
+    my_cpt_put_le16(p + 0x1a, c->min_io_size);
+    my_cpt_put_le32(p + 0x1c, c->opt_io_size);
+    p[0x20] = c->wce;
+    my_cpt_put_le16(p + 0x22, c->num_queues);
+    my_cpt_put_le32(p + 0x24, c->max_discard_sectors);
+    my_cpt_put_le32(p + 0x28, c->max_discard_seg);
+    my_cpt_put_le32(p + 0x2c, c->discard_sector_alignment);
+    my_cpt_put_le32(p + 0x30, c->max_write_zeroes_sectors);
+    my_cpt_put_le32(p + 0x34, c->max_write_zeroes_seg);
+    p[0x38] = c->write_zeroes_may_unmap;
+}
+
+static void blk_get_config(struct virtio_blk_config *c, const uint8_t *p)
+{
+    memset(c, 0, sizeof(*c));
+    c->capacity = my_cpt_get_le64(p + 0x00);
+    c->size_max = my_cpt_get_le32(p + 0x08);
+    c->seg_max = my_cpt_get_le32(p + 0x0c);
+    c->geometry.cylinders = my_cpt_get_le16(p + 0x10);
+    c->geometry.heads = p[0x12];
+    c->geometry.sectors = p[0x13];
+    c->blk_size = my_cpt_get_le32(p + 0x14);
+    c->physical_block_exp = p[0x18];
+    c->alignment_offset = p[0x19];
+    c->min_io_size = my_cpt_get_le16(p + 0x1a);
+    c->opt_io_size = my_cpt_get_le32(p + 0x1c);
+    c->wce = p[0x20];
+    c->num_queues = my_cpt_get_le16(p + 0x22);
+    c->max_discard_sectors = my_cpt_get_le32(p + 0x24);
+    c->max_discard_seg = my_cpt_get_le32(p + 0x28);
+    c->discard_sector_alignment = my_cpt_get_le32(p + 0x2c);
+    c->max_write_zeroes_sectors = my_cpt_get_le32(p + 0x30);
+    c->max_write_zeroes_seg = my_cpt_get_le32(p + 0x34);
+    c->write_zeroes_may_unmap = p[0x38];
+}
+
+static void blk_put_queue(uint8_t *p, const struct virtio_queue *q)
+{
+    my_cpt_put_le32(p + 0x00, q->layout);
+    my_cpt_put_le16(p + 0x04, q->last_avail_idx);
+    my_cpt_put_le16(p + 0x06, q->last_used_signalled);
+    p[0x08] = q->last_used_signalled_valid;
+    p[0x09] = q->last_avail_wrap_counter;
+    p[0x0a] = q->used_wrap_counter;
+    my_cpt_put_le16(p + 0x0c, q->used_idx);
+    my_cpt_put_le32(p + 0x10, q->desc_count);
+    my_cpt_put_le32(p + 0x14, q->align);
+    my_cpt_put_le64(p + 0x18, q->guest_pfn);
+    my_cpt_put_le64(p + 0x20, q->guest_page_size);
+    my_cpt_put_le64(p + 0x28, q->guest_addr);
+    my_cpt_put_le64(p + 0x30, q->total_size);
+    my_cpt_put_le32(p + 0x38, q->vring.num);
+    my_cpt_put_le64(p + 0x40, q->vring.desc_pa);
+    my_cpt_put_le64(p + 0x48, q->vring.avail_pa);
+    my_cpt_put_le64(p + 0x50, q->vring.used_pa);
+    for (unsigned int i = 0; i < VIRTIO_QUEUE_MAX_DESC; i++) {
+        uint8_t *e = p - VIRTIO_BLK_CPT_QUEUE + VIRTIO_BLK_CPT_PACKED + i * 4;
+        e[0] = q->packed_pending[i].valid;
+        my_cpt_put_le16(e + 2, q->packed_pending[i].ndescs);
+    }
+}
+
+static void blk_get_queue(struct virtio_queue *q, const uint8_t *p,
+                          struct virtio_device *dev)
+{
+    memset(q, 0, sizeof(*q));
+    q->layout = my_cpt_get_le32(p + 0x00);
+    q->last_avail_idx = my_cpt_get_le16(p + 0x04);
+    q->last_used_signalled = my_cpt_get_le16(p + 0x06);
+    q->last_used_signalled_valid = p[0x08];
+    q->last_avail_wrap_counter = p[0x09];
+    q->used_wrap_counter = p[0x0a];
+    q->used_idx = my_cpt_get_le16(p + 0x0c);
+    q->desc_count = my_cpt_get_le32(p + 0x10);
+    q->align = my_cpt_get_le32(p + 0x14);
+    q->guest_pfn = my_cpt_get_le64(p + 0x18);
+    q->guest_page_size = my_cpt_get_le64(p + 0x20);
+    q->guest_addr = my_cpt_get_le64(p + 0x28);
+    q->host_addr = 0;
+    q->total_size = my_cpt_get_le64(p + 0x30);
+    q->vring.num = my_cpt_get_le32(p + 0x38);
+    q->vring.desc_pa = my_cpt_get_le64(p + 0x40);
+    q->vring.avail_pa = my_cpt_get_le64(p + 0x48);
+    q->vring.used_pa = my_cpt_get_le64(p + 0x50);
+    for (unsigned int i = 0; i < VIRTIO_QUEUE_MAX_DESC; i++) {
+        const uint8_t *e = p - VIRTIO_BLK_CPT_QUEUE + VIRTIO_BLK_CPT_PACKED + i * 4;
+        q->packed_pending[i].valid = e[0];
+        q->packed_pending[i].ndescs = my_cpt_get_le16(e + 2);
+    }
+    q->vdev = dev;
+}
+
+static size_t virtio_blk_checkpoint_size(struct virtio_device *dev)
+{
+    return VIRTIO_BLK_CPT_SIZE;
+}
+
+static int virtio_blk_checkpoint_save(struct virtio_device *dev, void *buf,
+				      size_t len)
+{
+	struct virtio_blk_dev *vbdev = dev->emu_data;
+    uint8_t *state = buf;
+
+    if (len != VIRTIO_BLK_CPT_SIZE)
+		return VIRTIO_EINVALID;
+	for (unsigned int i = 0; i < VIRTIO_BLK_QUEUE_SIZE; i++) {
+		if (vbdev->reqs[i].read_iov || vbdev->reqs[i].data)
+			return VIRTIO_EBUSY;
+	}
+    memset(state, 0, len);
+    my_cpt_put_le32(state + 0x00, VIRTIO_BLK_CPT_MAGIC);
+    my_cpt_put_le32(state + 0x04, 2);
+    my_cpt_put_le32(state + 0x08, len);
+    my_cpt_put_le64(state + 0x10, vbdev->features);
+    blk_put_config(state + 0x18, &vbdev->config);
+    blk_put_queue(state + VIRTIO_BLK_CPT_QUEUE, &vbdev->vqs[0]);
+	return VIRTIO_OK;
+}
+
+static int virtio_blk_checkpoint_load(struct virtio_device *dev,
+				      const void *buf, size_t len)
+{
+	struct virtio_blk_dev *vbdev = dev->emu_data;
+    const uint8_t *state = buf;
+
+    if (len != VIRTIO_BLK_CPT_SIZE ||
+        my_cpt_get_le32(state + 0x00) != VIRTIO_BLK_CPT_MAGIC ||
+        my_cpt_get_le32(state + 0x04) != 2 ||
+        my_cpt_get_le32(state + 0x08) != len)
+        return VIRTIO_EINVALID;
+    vbdev->features = my_cpt_get_le64(state + 0x10);
+    blk_get_config(&vbdev->config, state + 0x18);
+    blk_get_queue(&vbdev->vqs[0], state + VIRTIO_BLK_CPT_QUEUE, dev);
+    return VIRTIO_OK;
+}
+
+static int virtio_blk_checkpoint_inflight(struct virtio_device *dev)
+{
+    struct virtio_blk_dev *vbdev = dev->emu_data;
+    if (virtio_queue_available(&vbdev->vqs[0])) {
+        return 1;
+    }
+    for (unsigned int i = 0; i < VIRTIO_BLK_QUEUE_SIZE; i++) {
+        if (vbdev->reqs[i].read_iov || vbdev->reqs[i].data) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static void virtio_blk_req_complete(struct virtio_device *dev,
 				    struct virtio_blk_dev *vbdev,
@@ -511,6 +678,10 @@ static struct virtio_emulator virtio_blk = {
 	/* VirtIO operations */
 	.get_host_features      = virtio_blk_get_host_features,
 	.set_guest_features     = virtio_blk_set_guest_features,
+	.checkpoint_size        = virtio_blk_checkpoint_size,
+	.checkpoint_save        = virtio_blk_checkpoint_save,
+	.checkpoint_load        = virtio_blk_checkpoint_load,
+	.checkpoint_inflight    = virtio_blk_checkpoint_inflight,
 	.init_vq                = virtio_blk_init_vq,
 	.init_vq_addr           = virtio_blk_init_vq_addr,
 	.reset_vq               = virtio_blk_reset_vq,

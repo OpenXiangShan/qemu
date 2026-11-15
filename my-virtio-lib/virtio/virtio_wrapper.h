@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include <stddef.h>
+
+#define VIRTIO_CHECKPOINT_EINVALID (-5)
 
 #define VIRTIO_EMU_NAME_BLK     "virtio_blk"
 #define VIRTIO_EMU_NAME_NET     "virtio_net"
@@ -173,6 +176,12 @@ virtio_handle_t virtio_mmio_create_ex(const char *name, uint64_t start, int len,
 				      struct libvirtio_ops *ops, void *priv,
 				      const struct virtio_mmio_options *opts);
 void virtio_mmio_destroy(virtio_handle_t handle);
+size_t virtio_checkpoint_size(virtio_handle_t handle);
+int virtio_checkpoint_save(virtio_handle_t handle, void *buf, size_t len);
+int virtio_checkpoint_load(virtio_handle_t handle, const void *buf, size_t len);
+int virtio_checkpoint_quiesce(virtio_handle_t handle);
+int virtio_checkpoint_resume(virtio_handle_t handle);
+int virtio_checkpoint_inflight(virtio_handle_t handle);
 virtio_handle_t virtio_gbus_create(const char *name, uint64_t start, int len,
 				   struct libvirtio_ops *ops, void *priv,
 				   const struct virtio_gbus_ops *gbus_ops,
