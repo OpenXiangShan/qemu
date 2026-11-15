@@ -153,6 +153,11 @@ struct virtio_emulator {
 	int  (*connect)(struct virtio_device *dev,
 			struct virtio_emulator *emu);
 	void (*disconnect)(struct virtio_device *dev);
+	size_t (*checkpoint_size)(struct virtio_device *dev);
+	int (*checkpoint_save)(struct virtio_device *dev, void *buf, size_t len);
+	int (*checkpoint_load)(struct virtio_device *dev, const void *buf,
+			       size_t len);
+	int (*checkpoint_inflight)(struct virtio_device *dev);
 };
 
 uint64_t virtio_get_gphys_from_hphys(struct virtio_device *dev, uint64_t hphys);

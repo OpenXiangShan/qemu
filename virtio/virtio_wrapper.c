@@ -12,6 +12,7 @@
 #include "virtio_genirq.h"
 #include "virtio_iommu.h"
 #include "virtio_video.h"
+#include "virtio_checkpoint.h"
 
 /*
  * Copyright (c) 2026 Beijing Institute of Open Source Chip (BOSC)
@@ -172,6 +173,11 @@ int virtio_mmio_write(virtio_handle_t handle, uint64_t addr, uint32_t val,
 
 	if (!dev)
 		return -1;
+	if (is_doorbell)
+		*is_doorbell = 0;
+	if (dev->checkpoint_blocked &&
+	    addr - dev->start == VMM_VIRTIO_MMIO_QUEUE_NOTIFY)
+		return 0;
 
 	return virtio_dev_mmio_write(dev, (uint32_t)(addr - dev->start), val, len,
 				     is_doorbell);
@@ -239,6 +245,174 @@ void virtio_mmio_destroy(virtio_handle_t handle)
 	list_del(&dev->list);
 	if (dev->ops && dev->ops->mm_free)
 		dev->ops->mm_free((uint64_t)(uintptr_t)dev, sizeof(*dev));
+}
+
+/* The outer transport record is deliberately a byte ABI.  It contains no
+ * pointers and does not depend on host alignment or byte order. */
+#define VIRTIO_CPT_CONFIG_SIZE 0x74U
+#define VIRTIO_CPT_QUEUE_SIZE  0x28U
+#define VIRTIO_CPT_HEADER_SIZE 0x18U
+
+static void cpt_put_config(uint8_t *p, const struct virtio_mmio_config *c)
+{
+    const uint8_t *v = (const uint8_t *)c;
+    for (unsigned int i = 0; i < sizeof(*c) / sizeof(uint32_t); i++) {
+        uint32_t n;
+        memcpy(&n, v + i * 4, sizeof(n));
+        my_cpt_put_le32(p + i * 4, n);
+    }
+}
+
+static void cpt_get_config(struct virtio_mmio_config *c, const uint8_t *p)
+{
+    uint8_t *v = (uint8_t *)c;
+    memset(c, 0, sizeof(*c));
+    for (unsigned int i = 0; i < sizeof(*c) / sizeof(uint32_t); i++) {
+        uint32_t n = my_cpt_get_le32(p + i * 4);
+        memcpy(v + i * 4, &n, sizeof(n));
+    }
+}
+
+static void cpt_put_queue(uint8_t *p, const struct virtio_mmio_queue_state *q)
+{
+    my_cpt_put_le32(p + 0x00, q->num);
+    my_cpt_put_le32(p + 0x04, q->align);
+    my_cpt_put_le32(p + 0x08, q->pfn);
+    my_cpt_put_le32(p + 0x0c, q->ready);
+    my_cpt_put_le64(p + 0x10, q->desc);
+    my_cpt_put_le64(p + 0x18, q->avail);
+    my_cpt_put_le64(p + 0x20, q->used);
+}
+
+static void cpt_get_queue(struct virtio_mmio_queue_state *q, const uint8_t *p)
+{
+    memset(q, 0, sizeof(*q));
+    q->num = my_cpt_get_le32(p + 0x00);
+    q->align = my_cpt_get_le32(p + 0x04);
+    q->pfn = my_cpt_get_le32(p + 0x08);
+    q->ready = my_cpt_get_le32(p + 0x0c);
+    q->desc = my_cpt_get_le64(p + 0x10);
+    q->avail = my_cpt_get_le64(p + 0x18);
+    q->used = my_cpt_get_le64(p + 0x20);
+}
+
+size_t virtio_checkpoint_size(virtio_handle_t handle)
+{
+	struct virtio_mmio_dev *dev = handle;
+	size_t emu_size = 0;
+
+	if (!dev)
+		return 0;
+	if (dev->dev.emu && dev->dev.emu->checkpoint_size)
+		emu_size = dev->dev.emu->checkpoint_size(&dev->dev);
+	return VIRTIO_CPT_HEADER_SIZE + VIRTIO_CPT_CONFIG_SIZE +
+		VMM_VIRTIO_MMIO_MAX_VQ * VIRTIO_CPT_QUEUE_SIZE + 16 + emu_size;
+}
+
+int virtio_checkpoint_save(virtio_handle_t handle, void *buf, size_t len)
+{
+	struct virtio_mmio_dev *dev = handle;
+	size_t need = virtio_checkpoint_size(handle);
+	size_t emu_size = need - VIRTIO_CPT_HEADER_SIZE - VIRTIO_CPT_CONFIG_SIZE -
+		VMM_VIRTIO_MMIO_MAX_VQ * VIRTIO_CPT_QUEUE_SIZE - 16;
+	uint8_t *p = buf;
+
+	if (!dev || !buf || len < need)
+		return VIRTIO_EINVALID;
+	memset(buf, 0, need);
+	my_cpt_put_le32(p + 0x00, MY_VIRTIO_CPT_MAGIC);
+	my_cpt_put_le32(p + 0x04, MY_VIRTIO_CPT_VERSION);
+	my_cpt_put_le32(p + 0x08, need);
+	my_cpt_put_le32(p + 0x0c, emu_size);
+	my_cpt_put_le32(p + 0x10, VIRTIO_CPT_CONFIG_SIZE);
+	my_cpt_put_le32(p + 0x14, VMM_VIRTIO_MMIO_MAX_VQ);
+	p += VIRTIO_CPT_HEADER_SIZE;
+	cpt_put_config(p, &dev->config);
+	p += VIRTIO_CPT_CONFIG_SIZE;
+	for (unsigned int i = 0; i < VMM_VIRTIO_MMIO_MAX_VQ; i++) {
+		cpt_put_queue(p, &dev->queues[i]);
+		p += VIRTIO_CPT_QUEUE_SIZE;
+	}
+	my_cpt_put_le64(p + 0x00, dev->dev.guest_features);
+	my_cpt_put_le64(p + 0x08, dev->dev.transport_features);
+	p += 16;
+	if (emu_size && dev->dev.emu->checkpoint_save)
+		return dev->dev.emu->checkpoint_save(&dev->dev, p, emu_size);
+	return VIRTIO_OK;
+}
+
+int virtio_checkpoint_load(virtio_handle_t handle, const void *buf, size_t len)
+{
+	struct virtio_mmio_dev *dev = handle;
+	const uint8_t *p = buf;
+	size_t expected, emu_size;
+
+	if (!dev || !buf || len < VIRTIO_CPT_HEADER_SIZE +
+	    VIRTIO_CPT_CONFIG_SIZE + VMM_VIRTIO_MMIO_MAX_VQ * VIRTIO_CPT_QUEUE_SIZE + 16 ||
+	    my_cpt_get_le32(p + 0x00) != MY_VIRTIO_CPT_MAGIC ||
+	    my_cpt_get_le32(p + 0x04) != MY_VIRTIO_CPT_VERSION ||
+	    my_cpt_get_le32(p + 0x08) != len ||
+	    my_cpt_get_le32(p + 0x10) != VIRTIO_CPT_CONFIG_SIZE ||
+	    my_cpt_get_le32(p + 0x14) != VMM_VIRTIO_MMIO_MAX_VQ)
+		return VIRTIO_EINVALID;
+	expected = dev->dev.emu && dev->dev.emu->checkpoint_size ?
+		dev->dev.emu->checkpoint_size(&dev->dev) : 0;
+	emu_size = my_cpt_get_le32(p + 0x0c);
+	if (emu_size != expected || len != VIRTIO_CPT_HEADER_SIZE +
+	    VIRTIO_CPT_CONFIG_SIZE + VMM_VIRTIO_MMIO_MAX_VQ * VIRTIO_CPT_QUEUE_SIZE +
+	    16 + emu_size)
+		return VIRTIO_EINVALID;
+	p += VIRTIO_CPT_HEADER_SIZE;
+	cpt_get_config(&dev->config, p);
+	p += VIRTIO_CPT_CONFIG_SIZE;
+	for (unsigned int i = 0; i < VMM_VIRTIO_MMIO_MAX_VQ; i++) {
+		cpt_get_queue(&dev->queues[i], p);
+		p += VIRTIO_CPT_QUEUE_SIZE;
+	}
+	dev->dev.guest_features = my_cpt_get_le64(p + 0x00);
+	dev->dev.transport_features = my_cpt_get_le64(p + 0x08);
+	p += 16;
+	if (expected && dev->dev.emu->checkpoint_load)
+		return dev->dev.emu->checkpoint_load(&dev->dev, p, expected);
+	return VIRTIO_OK;
+}
+
+int virtio_checkpoint_quiesce(virtio_handle_t handle)
+{
+	struct virtio_mmio_dev *dev = handle;
+	if (!dev || !dev->dev.emu_data) {
+		return VIRTIO_EINVALID;
+	}
+	dev->checkpoint_blocked = true;
+	if (virtio_checkpoint_inflight(handle)) {
+		dev->checkpoint_blocked = false;
+		return VIRTIO_EBUSY;
+	}
+	return VIRTIO_OK;
+}
+
+int virtio_checkpoint_resume(virtio_handle_t handle)
+{
+	struct virtio_mmio_dev *dev = handle;
+	if (!dev)
+		return VIRTIO_EINVALID;
+	dev->checkpoint_blocked = false;
+	return VIRTIO_OK;
+}
+
+int virtio_checkpoint_inflight(virtio_handle_t handle)
+{
+	struct virtio_mmio_dev *dev = handle;
+	if (!dev) {
+		return 1;
+	}
+	if (dev->config.interrupt_state) {
+		return 1;
+	}
+	if (dev->dev.emu && dev->dev.emu->checkpoint_inflight) {
+		return dev->dev.emu->checkpoint_inflight(&dev->dev);
+	}
+	return 0;
 }
 
 virtio_handle_t virtio_mmio_create(const char *name, uint64_t start, int len,
