@@ -265,6 +265,15 @@
       },
       "jf_path": "hejian-workspace/guoyaxing/qemu-ci/virtio-video/20261107/socket/initramfs.cpio",
       "publication_note": "Published unchanged 20261107 guest baseline; existing user JF authentication verified metadata; see ASSETS.md for download/run evidence and GitLab boundary."
+    },
+    "kmh_checkpoint_initrd": {
+      "path": "qemu-ci/checkpoint/kunminghu/20261116/718411d17729/initramfs.cpio",
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/checkpoint/kunminghu/20261116/718411d17729/initramfs.cpio",
+      "size": 1873920,
+      "sha256": "718411d17729997a2258f6b1646b564da8be25673bdf59035017f140f1bec547",
+      "source": "Unchanged initramfs used by locked iommu_kernel; Kunminghu CI extracts only the static BusyBox and constructs its own /init from current test sources.",
+      "license": "GPL-2.0-only (BusyBox)",
+      "publication": "metadata-verified-20261116"
     }
   }
 }

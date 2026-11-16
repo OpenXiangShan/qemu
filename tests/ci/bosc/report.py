@@ -29,6 +29,9 @@ def aggregate(work, group=None):
                 if case["kind"] == "virtio-video":
                     from video_checks import evidence_assertions
                     evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
+                if case["kind"] == "kmh-checkpoint":
+                    from kmh_checkpoint_checks import evidence_assertions
+                    evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
                 if case["kind"] == "checkpoint":
                     from checkpoint_checks import evidence_assertions
                     evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
@@ -80,6 +83,9 @@ def aggregate(work, group=None):
     video_manifest = work / "bundle-video/build.json"
     if video_manifest.exists():
         report["video_build"] = read_json(video_manifest)
+    kmh_manifest = work / "bundle-kmh-checkpoint/build.json"
+    if kmh_manifest.exists():
+        report["kmh_checkpoint_build"] = read_json(kmh_manifest)
     report["counting_note"] = "Counts include qtest executable containers AND their subtests; MCU count assertions are separate. Consult the selected case manifest for MR/extended coverage."
     report_dir = work / "reports" / (group or "all")
     write_json(report_dir / "summary.json", report)

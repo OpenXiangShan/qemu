@@ -27,7 +27,7 @@
 ## 1. 覆盖范围与计数
 
 当前有 **50 个自动执行单元**：23 个 Linux 配置、1 个 ITGen 配置、4 个 qtest
-可执行文件、16 个 libqemu 用例、6 个 virtio-video 用例；另有 7 个手动 checkpoint。
+可执行文件、16 个 libqemu 用例、6 个 virtio-video 用例；另有 7 个 BOSC 和 4 个 Kunminghu 手动 checkpoint。
 qtest 内部共 **38 个子测试**：die/timebase/DDR 11 个、AXI traffic 4 个、PCIe 11 个、
 DID mapper 12 个。普通 MR 最多选择 39 个执行单元，另有 11 个 extended 配置。
 
@@ -776,3 +776,11 @@ GitLab 的 `bosc:build-video`、`bosc:virtio-video` 和最终 `bosc:report` 消�
 八项固定镜像的来源、JF 发布及空缓存下载证据见 [ASSETS.md](ASSETS.md)，离线布局及构建工具见
 [virtio-video/README.md](virtio-video/README.md)。普通 CI 不运行 guest 构建脚本。
 PPM、自由运行传感器丢帧、视频 IOMMU/packed attachment 和完整 v10 一致性仍不在覆盖范围。
+
+## XiangShan Kunminghu checkpoint 手动组
+
+`kmh-checkpoint-cpu`、`kmh-checkpoint-blk`、`kmh-checkpoint-invalid` 和
+`kmh-checkpoint-linux-ext4` 注册在 `kmh-checkpoint` 组，由独立
+`bosc:kmh-checkpoint` 手动 job 执行，不参与普通自动选测。四项分别有
+7、8、11、9 个必需子检查；缺失、重复、错误结果或来源不匹配均失败。
+用例步骤、PASS 条件、构建及 JF 输入见 [KMH-CHECKPOINT.md](KMH-CHECKPOINT.md)。

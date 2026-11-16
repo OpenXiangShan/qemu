@@ -25,7 +25,12 @@ VIDEO_CONFIGURE = [*(v for v in CONFIGURE if v != "--disable-my-virtio"),
                    "--enable-my-virtio", "--disable-libqemu"]
 
 
+KMH_CHECKPOINT_CONFIGURE = [*VIDEO_CONFIGURE, "--enable-zstd", "--disable-debug-info"]
+
+
 def case_profile(case):
+    if case["kind"] == "kmh-checkpoint":
+        return "kmh-checkpoint"
     if case["kind"].startswith("libqemu"):
         return "libqemu"
     return "video" if case["kind"] == "virtio-video" else "system"
@@ -53,11 +58,11 @@ def doctor(work, cases):
         required += ["dtc", "fdtget", "fdtput"]
     if any(c["kind"] == "libqemu-compose-linux" and c["devices"] for c in cases):
         required += ["e2fsck", "cp"]
-    checkpoint = any(c["kind"] == "checkpoint" for c in cases)
+    checkpoint = any(c["kind"] in ("checkpoint", "kmh-checkpoint") for c in cases)
     if checkpoint:
         required += ["riscv64-linux-gnu-gcc", "riscv64-linux-gnu-objcopy", "zstd"]
-    if any(c.get("scenario") in ("linux-v2", "linux-litmus") for c in cases):
-        required += ["debugfs", "mke2fs", "cp"]
+    if any(c.get("scenario") in ("linux-v2", "linux-litmus", "linux-ext4") for c in cases):
+        required += ["debugfs", "mke2fs", "cp", "e2fsck", "riscv64-linux-gnu-ld"]
     tools = {tool: shutil.which(tool) for tool in required}
     errors = [f"missing tool: {key}" for key, value in tools.items() if not value]
     if sys.version_info < (3, 10):
@@ -100,7 +105,7 @@ def doctor(work, cases):
 
 
 def build(work, cases, jobs=8, profile="all"):
-    for name in ("system", "libqemu", "video"):
+    for name in ("system", "libqemu", "video", "kmh-checkpoint"):
         if profile not in ("all", name):
             continue
         selected = [c for c in cases if case_profile(c) == name]
@@ -122,9 +127,10 @@ def build_profile(work, cases, jobs, profile):
     env.update({"CCACHE_DIR": str(work / "ccache"),
                 "PIP_CACHE_DIR": str(work / "pip-cache")})
     options = {"libqemu": LIB_CONFIGURE, "video": VIDEO_CONFIGURE,
+               "kmh-checkpoint": KMH_CHECKPOINT_CONFIGURE,
                "system": [*CONFIGURE, "--disable-libqemu"]}[profile]
-    if any(c["kind"] == "checkpoint" for c in cases):
-        options = [*options, "--enable-zstd"]
+    if any(c["kind"] in ("checkpoint", "kmh-checkpoint") for c in cases):
+        options = [o for o in options if o != "--enable-zstd"] + ["--enable-zstd"]
     prefix = "" if profile == "system" else profile + "-"
     run_logged([SOURCE / "configure", *options], work / (prefix + "configure.log"),
                cwd=build_dir, env=env, timeout=600)
@@ -151,7 +157,9 @@ def build_profile(work, cases, jobs, profile):
         files[str((firmware / name).relative_to(bundle))] = sha256(firmware / name)
     if not library:
         from checkpoint_build import build_fixtures
-        files.update(build_fixtures(work, bundle, cases))
+        files.update(build_fixtures(work, bundle, [c for c in cases if c["kind"] == "checkpoint"]))
+        from kmh_checkpoint_build import build_fixtures as build_kmh_fixtures
+        files.update(build_kmh_fixtures(work, bundle, cases))
         run_logged([bundle / "qemu-system-riscv64", "--version"],
                    bundle / "qemu-version.log", timeout=30)
     final_source = source_identity()
@@ -174,6 +182,10 @@ def verify_bundle(work, case):
             manifest.get("profile") != "video"
             or "--enable-my-virtio" not in manifest.get("configure", [])):
         raise ValueError("virtio-video requires a video-enabled build")
+    if case["kind"] == "kmh-checkpoint" and (
+            manifest.get("profile") != "kmh-checkpoint"
+            or not {"--enable-my-virtio", "--enable-zstd"}.issubset(manifest.get("configure", []))):
+        raise ValueError("Kunminghu checkpoint requires my-virtio and Zstd build")
     current = source_identity()
     for key in ("revision", "tracked_diff_sha256", "untracked_sources"):
         if manifest["source"][key] != current[key]:
@@ -186,8 +198,12 @@ def verify_bundle(work, case):
         if proc.returncode or "not found" in proc.stdout:
             raise RuntimeError(f"missing shared libraries for {target}")
     for name, digest in manifest["files"].items():
-        if name.startswith(("share/", "checkpoint/")) and sha256(bundle / name) != digest:
+        if name.startswith(("share/", "checkpoint/", "kmh-checkpoint/")) and sha256(bundle / name) != digest:
             raise ValueError(f"firmware/fixture bundle hash mismatch: {name}")
     if case["kind"] == "checkpoint":
         from checkpoint_build import verify_fixtures
         verify_fixtures(bundle)
+
+    if case["kind"] == "kmh-checkpoint":
+        from kmh_checkpoint_build import verify_fixtures as verify_kmh_fixtures
+        verify_kmh_fixtures(bundle)

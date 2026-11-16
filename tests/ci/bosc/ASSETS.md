@@ -4,7 +4,7 @@
 六个文件；release 三项复用现有正式文件，其他三项新上传。
 随后从空缓存下载全部六项，在独立 checkout 构建 QEMU 并通过第一阶段全量验证。
 CI 本身仍只有读取接口，不执行上传或固件构建。
-当前锁文件包含二十二项输入，按选中用例取用；其中五项 checkpoint 输入仅在手动运行时使用。
+当前锁文件包含二十三项输入，按选中用例取用；其中五项 checkpoint 输入仅在手动运行时使用。
 
 2026-10-27 的 APP 中断修复镜像由干净 Linux 提交
 `867b35c450d24d5cde20bcf9f1cc0b135fc872d9` 构建，工具链仍为
@@ -235,3 +235,15 @@ workload-builder `0259dedee4490749f22201bd3c887c3043a55ae2`。
 manifest、SHA256SUMS 和本轮验证索引也在同一 JF 版本目录发布。
 下载使用现有用户 JF 认证；GitLab 专用只读 token 和线上 pipeline 尚未验收。
 旧 pipeline 重试仍使用旧锁文件，须在包含本次锁文件的新提交上运行。
+
+## Kunminghu checkpoint 输入
+
+`kmh-checkpoint-linux-ext4` 复用已发布的 `video_kernel` 和
+`video_socket_firmware`，另固定 `kmh_checkpoint_initrd`：
+`hejian-workspace/guoyaxing/qemu-ci/checkpoint/kunminghu/20261116/718411d17729/initramfs.cpio`。
+大小为 1,873,920 bytes，SHA256 为
+`718411d17729997a2258f6b1646b564da8be25673bdf59035017f140f1bec547`。
+该输入与 `iommu_kernel` 记录的 initramfs hash 相同。CI 只提取静态 BusyBox，
+使用当前源码编译测试 helper 和生成新的 /init，不运行归档中的原始 /init。
+2026-11-16 已独立发布并校验远端 metadata；同目录 `provenance.json` 记录来源。
+没有上传切片或可写盘作为 CI 的固定输入：每次均由当前 QEMU 制作并恢复。

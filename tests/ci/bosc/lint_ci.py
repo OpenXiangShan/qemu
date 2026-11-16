@@ -32,7 +32,7 @@ def validate_cases(cases, assets):
             raise ValueError("asset must have fixed size, SHA256 and JF path")
     for case in cases:
         if (case.get("tier") not in ("mr", "extended", "manual")
-                or case.get("tier") == "manual" and case["kind"] != "checkpoint"):
+                or case.get("tier") == "manual" and case["kind"] not in ("checkpoint", "kmh-checkpoint")):
             raise ValueError(f"invalid case tier: {case['id']}")
         if not set(case["assets"]).issubset(assets):
             raise ValueError(f"unknown asset in {case['id']}")
@@ -48,6 +48,13 @@ def validate_cases(cases, assets):
                     or case["timeout"] < {"qom": 60, "linux": 600, "socket": 180}.get(scenario, 0)
                     or scenario == "socket" and case.get("socket_mode") not in SOCKET_MODES):
                 raise ValueError("invalid virtio-video case/assets: " + case["id"])
+        if case["kind"] == "kmh-checkpoint":
+            from kmh_checkpoint_checks import ASSETS, EXPECTED
+            if (case["owner"] != "kmh" or case["group"] != "kmh-checkpoint"
+                    or case.get("scenario") not in EXPECTED or case["tier"] != "manual"
+                    or case["timeout"] < 120
+                    or set(case["assets"]) != (ASSETS if case["scenario"] == "linux-ext4" else set())):
+                raise ValueError("invalid Kunminghu checkpoint scenario/assets: " + case["id"])
         if case["kind"] == "checkpoint":
             from checkpoint_checks import EXPECTED
             scenario = case.get("scenario")
@@ -184,6 +191,12 @@ def main():
         raise ValueError("checkpoint must be an independent manual-only job")
     if "bosc:checkpoint" in config["bosc:report"]["dependencies"]:
         raise ValueError("automatic report must not wait for optional checkpoint execution")
+    kmh = config["bosc:kmh-checkpoint"]
+    if (kmh.get("when") != "manual" or kmh.get("dependencies") != [] or kmh.get("needs") != []
+            or kmh.get("extends") or kmh.get("script") != [
+                'python3 tests/ci/bosc/ci.py all --work-dir "$BOSC_CI_KMH_CHECKPOINT_WORK" --group kmh-checkpoint --jobs "$BOSC_CI_JOBS"']
+            or "bosc:kmh-checkpoint" in config["bosc:report"]["dependencies"]):
+        raise ValueError("Kunminghu checkpoint must be an independent manual-only job")
     if config["bosc:report"]["when"] != "always":
         raise ValueError("final report must run after failures")
     print("PASS: offline YAML/manifest checks (target GitLab CI Lint still required)")

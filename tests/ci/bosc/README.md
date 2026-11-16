@@ -163,7 +163,7 @@ release 升级通过独立制品验证和锁文件 MR，普通 MR 不使用 late
 
 ## 首批覆盖和结果
 
-共 50 个自动执行单元（含 extended，不含 7 个手动 checkpoint）：原有 9 个 Linux 配置、5 个原生 IOMMU Linux
+共 50 个自动执行单元（含 extended，不含 7 个 BOSC 和 4 个 Kunminghu 手动 checkpoint）：原有 9 个 Linux 配置、5 个原生 IOMMU Linux
 配置、9 个 DID mapper Linux 配置、1 个 ITGen、4 个 qtest 可执行文件，以及
 16 个 libqemu 用例，以及 6 个 virtio-video 用例；qtest 共 38 个子测试。MR 最多选中 39 个执行单元，
 其余 11 个配置属于 extended；具体层级以 cases.json 为准。
@@ -204,7 +204,7 @@ PASS、FAIL、XFAIL、XPASS、NOT_SELECTED 分开统计。选中结果缺失、�
 两种 guest exit 检查、两种四核 KMH Linux boot/API shutdown，以及四种从零组装的
 单核 Linux 拓扑（minimal、blk、NVMe、extended 双盘/profile）。库 profile 启用
 my-virtio；组装存储用例从 RAM shell 执行真实 I/O、完全卸载、fd 关闭和 fsck。
-普通 QEMU 构建显式关闭 libqemu；system、libqemu 和 video 三个 profile 的来源和 hash 分别校验。
+普通 QEMU 构建显式关闭 libqemu；system、libqemu、video 和 kmh-checkpoint 四个 profile 的来源和 hash 分别校验。
 用例表、PASS 条件、配置、复现命令和后续双盘覆盖条件见 [LIBQEMU.md](LIBQEMU.md)。
 
 ## 原生 system IOMMU Linux 门禁
@@ -373,3 +373,16 @@ python3 tests/ci/bosc/ci.py all --group virtio-video --jobs 8
 `--assets-dir` 或 `--asset ID=PATH` 提供精确匹配的输入；缺失/损坏会失败。
 离线布局及独立重建工具见
 [virtio-video/README.md](virtio-video/README.md) 和 [ASSETS.md](ASSETS.md)。
+
+## Kunminghu checkpoint 专项
+
+新增 `kmh-checkpoint` 组，包含 CPU/平台、virtio-blk 队列、错误输入和 Linux
+ext4 四个手动用例。GitLab 点击 `bosc:kmh-checkpoint`，或本地执行：
+
+```sh
+python3 tests/ci/bosc/ci.py all --group kmh-checkpoint --jobs 8
+```
+
+独立构建启用 my-virtio/Zstd，使用 512 MiB DDR。Linux 恢复后运行普通 shell 的
+ls、O_DIRECT 读写、创建文件与 umount，再离线检查磁盘。镜像从固定 JF 输入取得；
+逐项断言、覆盖边界、输入与清理方式见 [KMH-CHECKPOINT.md](KMH-CHECKPOINT.md)。

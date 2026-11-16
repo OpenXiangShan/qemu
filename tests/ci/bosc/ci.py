@@ -97,6 +97,9 @@ def run_cases(args, work, cases):
                 if isinstance(exc, KeyboardInterrupt):
                     interrupted_error = exc
             finally:
+                if case.get("kind") == "kmh-checkpoint":
+                    from kmh_checkpoint_runner import cleanup as cleanup_checkpoint
+                    cleanup_checkpoint(work, case, directory)
                 if case.get("kind") == "iommu-linux":
                     from runner import cleanup_nvme
                     cleanup_nvme(work, case, directory)
@@ -126,8 +129,8 @@ def parser():
     p.add_argument("--case", action="append", help="select explicit local case(s), or filter already selected run cases")
     p.add_argument("--group", choices=sorted({c["group"] for c in catalog()}))
     p.add_argument("--jobs", type=int, default=8)
-    p.add_argument("--profile", choices=("all", "system", "libqemu", "video"), default="all",
-                   help="build only: choose system/libqemu/video build (default all as selected)")
+    p.add_argument("--profile", choices=("all", "system", "libqemu", "video", "kmh-checkpoint"), default="all",
+                   help="build only: choose system/libqemu/video/kmh-checkpoint build (default all as selected)")
     return p
 
 

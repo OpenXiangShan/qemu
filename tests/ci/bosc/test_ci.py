@@ -176,6 +176,151 @@ class VideoTests(unittest.TestCase):
                 build.verify_bundle(work, case)
 
 
+class KunminghuCheckpointTests(unittest.TestCase):
+    cases = [c for c in catalog() if c["kind"] == "kmh-checkpoint"]
+
+    def test_locked_busybox_archive_and_deterministic_initramfs(self):
+        import struct
+        from kmh_checkpoint_initrd import busybox_from_cpio, create
+
+        def archive(payload):
+            name = b"./bin/busybox\0"
+            fields = [1, 0o100755, 0, 0, 1, 0, len(payload), 0, 0, 0, 0, len(name), 0]
+            header = b"070701" + b"".join(f"{value:08x}".encode() for value in fields) + name
+            return header + b"\0" * (-len(header) % 4) + payload
+
+        elf = bytearray(120)
+        elf[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<H", elf, 18, 243)
+        struct.pack_into("<Q", elf, 32, 64)
+        struct.pack_into("<HH", elf, 54, 56, 1)
+        struct.pack_into("<I", elf, 64, 1)  # PT_LOAD, no dynamic interpreter.
+        raw = archive(elf)
+        self.assertEqual(busybox_from_cpio(raw), elf)
+        for invalid in (raw[:109], raw[:-1], archive(b"\x7fELF\x02\x01")):
+            with self.assertRaises(ValueError):
+                busybox_from_cpio(invalid)
+        for offset, value in ((18, 62), (64, 3)):
+            bad = bytearray(elf)
+            bad[offset] = value
+            with self.assertRaises(ValueError):
+                busybox_from_cpio(archive(bad))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "locked.cpio").write_bytes(raw)
+            (root / "init").write_bytes(b"#!/bin/sh\necho current-shell\n")
+            (root / "helper").write_bytes(b"current-source-io-helper")
+            for name in ("first.cpio", "second.cpio"):
+                create(root / "locked.cpio", root / "init", root / "helper", root / name)
+            result = (root / "first.cpio").read_bytes()
+            self.assertEqual(result, (root / "second.cpio").read_bytes())
+            self.assertEqual(busybox_from_cpio(result), elf)
+            self.assertIn(b"current-shell", result)
+            self.assertIn(b"current-source-io-helper", result)
+
+    def test_manual_selection_and_group(self):
+        import ci
+        ids = {c["id"] for c in self.cases}
+        self.assertEqual(len(ids), 4)
+        for name in ("hw/riscv/xiangshan_kmh_checkpoint.c", "my-virtio-lib/virtio_checkpoint.c",
+                     "third_party/kmh-portable-restore/native.c", "tests/ci/bosc/kmh_checkpoint_runner.py"):
+            for extended in (False, True):
+                self.assertTrue(ids.isdisjoint(choose([name], extended=extended)["selected"]))
+        for env in ({"CI_PIPELINE_SOURCE": "schedule"}, {"BOSC_CI_FULL": "1"}):
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True):
+                self.assertTrue(ids.isdisjoint(select(Path(tmp), full=True)["selected"]))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "argv", [
+                "ci.py", "select", "--group", "kmh-checkpoint", "--work-dir", tmp]):
+            self.assertEqual(ci.main(), 0)
+            self.assertEqual(set(assets.read_json(Path(tmp) / "selected-tests.json")["selected"]), ids)
+
+    def test_profile_and_manifest_contract(self):
+        import build
+        from lint_ci import validate_cases
+        specs = assets.read_json(HERE / "images.lock.json")["assets"]
+        validate_cases(self.cases, specs)
+        self.assertTrue({"--enable-my-virtio", "--enable-zstd"}.issubset(build.KMH_CHECKPOINT_CONFIGURE))
+        self.assertIn("--disable-my-virtio", build.CONFIGURE)
+        for case in self.cases:
+            self.assertEqual(build.case_profile(case), "kmh-checkpoint")
+        for edits in ({"tier": "mr"}, {"scenario": "unknown"}, {"group": "checkpoint"},
+                      {"owner": "bosc"}, {"assets": ["rootfs"]}):
+            with self.subTest(edits=edits), self.assertRaises(ValueError):
+                validate_cases([dict(self.cases[0], **edits)], specs)
+        with tempfile.TemporaryDirectory() as tmp, patch("build.build_profile") as call:
+            build.build(Path(tmp), [self.cases[0]], profile="kmh-checkpoint")
+            self.assertEqual(call.call_args.args[1:], ([self.cases[0]], 8, "kmh-checkpoint"))
+
+    def test_evidence_rejects_partial_or_forged_success(self):
+        from kmh_checkpoint_checks import EXPECTED, evidence_assertions
+        for case in self.cases:
+            evidence = dict(scenario=case["scenario"], check_count=len(EXPECTED[case["scenario"]]),
+                            commands=2, scratch_cleaned=True, guest_exit=0, qemu_sha256="a" * 64,
+                            input_sha256={name: assets.read_json(HERE / "images.lock.json")["assets"][name]["sha256"]
+                                          for name in case["assets"]}, logs={"qemu.log": "b" * 64},
+                            frozen_unchanged=True, portable_sections=[5, 2, 3],
+                            persisted_bytes=4096 if case["scenario"] == "linux-ext4" else 512,
+                            direct_io=True, unmounted=True, fsck_exit=0)
+            checks = [dict(id=name, status="PASS") for name in EXPECTED[case["scenario"]]]
+            evidence_assertions(case, evidence, checks)
+            for edits in ({"logs": {}}, {"commands": True}, {"scratch_cleaned": False},
+                          {"guest_exit": 1}, {"check_count": 0}):
+                with self.assertRaises(ValueError):
+                    evidence_assertions(case, dict(evidence, **edits), checks)
+            for bad in (checks[:-1], checks + checks, [dict(c, status="FAIL") for c in checks]):
+                with self.assertRaises(ValueError):
+                    evidence_assertions(case, evidence, bad)
+        case = next(c for c in self.cases if c["scenario"] == "linux-ext4")
+        for edits in ({"direct_io": False}, {"persisted_bytes": 0}, {"unmounted": False},
+                      {"frozen_unchanged": False}, {"input_sha256": {}}):
+            with self.assertRaises(ValueError):
+                evidence_assertions(case, dict(evidence, **edits), checks)
+
+    def test_report_rejects_missing_acceptance(self):
+        case = self.cases[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            selection = select(root, case_ids=[case["id"]])
+            write_json(root / "results" / case["id"] / "result.json", dict(
+                id=case["id"], status="PASS", evidence={}, checks=[], run_id=selection["run_id"],
+                selection_sha256=selection["config_sha256"]))
+            self.assertEqual(aggregate(root, "kmh-checkpoint")["status"], "FAIL")
+
+    def test_cold_boot_or_failed_io_cannot_pass(self):
+        from kmh_checkpoint_checks import LINUX_MARKERS, ordered, validate_log
+        good = "\n".join(LINUX_MARKERS)
+        ordered(good, LINUX_MARKERS)
+        for text in (good.replace("LINUX_EXT4_UMOUNT_PASS", "missing"), good + "\nLINUX_EXT4_FAIL",
+                     good + "\nBuffer I/O error", "\n".join(reversed(LINUX_MARKERS))):
+            with self.assertRaises(AssertionError):
+                ordered(text, LINUX_MARKERS)
+        with self.assertRaises(AssertionError):
+            validate_log("Linux version", forbidden=["Linux version"])
+
+    def test_cleanup_preserves_other_runs(self):
+        from kmh_checkpoint_runner import cleanup
+        case = self.cases[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            own = root / "scratch" / case["id"]
+            other = root / "scratch/other"
+            own.mkdir(parents=True); other.mkdir()
+            (own / "large.bin").write_bytes(b"own")
+            (other / "keep.bin").write_bytes(b"keep")
+            cleanup(root, case, root / "results" / case["id"])
+            cleanup(root, case, root / "results" / case["id"])
+            self.assertFalse(own.exists())
+            self.assertEqual((other / "keep.bin").read_bytes(), b"keep")
+
+    def test_fixture_changes_invalidate_selection(self):
+        from common import config_hash
+        path = HERE / "kmh-checkpoint/guest/init.sh"
+        read = Path.read_bytes
+        original = config_hash()
+        with patch.object(Path, "read_bytes", lambda p: read(p) + (b"changed" if p == path else b"")):
+            self.assertNotEqual(original, config_hash())
+
+
 class CheckpointTests(unittest.TestCase):
     def test_checkpoint_selection_is_always_manual(self):
         ids = {c["id"] for c in catalog() if c["kind"] == "checkpoint"}
@@ -748,7 +893,8 @@ class IommuTests(unittest.TestCase):
                         self.assertEqual(len(disks), case["disks"])
                         for disk in disks:
                             self.assertEqual(disk.stat().st_size, 64*1024*1024)
-                            self.assertEqual(disk.stat().st_blocks, 0)
+                            # NFS may allocate a small extent for an otherwise sparse file.
+                            self.assertLess(disk.stat().st_blocks * 512, disk.stat().st_size // 16)
                         for i, bus in enumerate(case["nvme_buses"]):
                             self.assertIn(f"nvme,drive=nvme{i},bus={bus},addr=0,serial=BOSC-CI-{i}", args)
                         if error:

@@ -12,6 +12,18 @@
   "rules": [
     {
       "patterns": [
+        "tests/ci/bosc/kmh-checkpoint/*",
+        "tests/ci/bosc/kmh_checkpoint*.py",
+        "hw/riscv/xiangshan_kmh_checkpoint*",
+        "include/hw/riscv/xiangshan_kmh_checkpoint.h"
+      ],
+      "owners": [
+        "kmh"
+      ],
+      "reason": "Kunminghu CPU and virtio-blk checkpoint"
+    },
+    {
+      "patterns": [
         "tests/ci/bosc/virtio-video/*",
         "tests/ci/bosc/video_*.py",
         "hw/misc/bosc_video_backend.c",
@@ -21,6 +33,17 @@
         "kmh"
       ],
       "reason": "KMH virtio-video backend and acceptance workflow"
+    },
+    {
+      "patterns": [
+        "third_party/kmh-portable-restore/*",
+        "contrib/kmh-checkpoint/*"
+      ],
+      "owners": [
+        "bosc",
+        "kmh"
+      ],
+      "reason": "Shared native checkpoint firmware and unpack utility"
     },
     {
       "patterns": [
