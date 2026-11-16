@@ -175,17 +175,11 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
 # HPPA devices
 system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
 
-if get_option('my_virtio_video_backend').enabled()
+if get_option('my_virtio').enabled()
   if host_os != 'linux'
-    error('BOSC video backend currently requires Linux pthreads')
-  endif
-  if not get_option('my_virtio').enabled()
-    error('video backend requires --enable-my-virtio')
+    error('my-virtio video backend currently requires Linux pthreads')
   endif
   system_ss.add(files('bosc_video_backend.c', 'my_virtio_video.c'))
-endif
-
-if get_option('my_virtio').enabled()
   my_virtio_lib_dir = join_paths(meson.project_source_root(), 'my-virtio-lib')
   my_virtio_lib_build_dir = join_paths(meson.project_build_root(), 'my-virtio-lib-build')
   my_virtio_lib_output_dir = join_paths(meson.project_build_root(), 'hw/misc')
@@ -202,7 +196,7 @@ if get_option('my_virtio').enabled()
       'OUTPUT_DIR=' + my_virtio_lib_output_dir,
       'CC=' + ' '.join(meson.get_compiler('c').cmd_array()),
       'BACKEND_NET=y',
-      'BACKEND_VIDEO=' + (get_option('my_virtio_video_backend').enabled() ? 'y' : 'n'),
+      'BACKEND_VIDEO=y',
       'PIC=' + (enable_libqemu ? 'y' : 'n'),
       'all',
     ],

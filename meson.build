@@ -2559,8 +2559,6 @@ config_host_data.set('CONFIG_LINUX_IO_URING', linux_io_uring.found())
 config_host_data.set('CONFIG_LIBPMEM', libpmem.found())
 config_host_data.set('CONFIG_MODULES', enable_modules)
 config_host_data.set('CONFIG_MY_VIRTIO', get_option('my_virtio').enabled())
-config_host_data.set('CONFIG_MY_VIRTIO_VIDEO_BACKEND',
-                     get_option('my_virtio_video_backend').enabled())
 config_host_data.set('CONFIG_IO_SYSTEM', get_option('io_system').enabled())
 config_host_data.set('CONFIG_KVM_M_MODE', get_option('kvm_m_mode').enabled())
 config_host_data.set('CONFIG_KVM_NESTED', get_option('kvm_nested').enabled())

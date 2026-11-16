@@ -324,6 +324,24 @@ configure 时需要显式加 ``--enable-my-virtio``：
    $ ./configure --target-list=riscv64-softmmu --disable-werror --disable-docs --enable-my-virtio
    $ ninja -C build qemu-system-riscv64
 
+在 Linux 宿主上，该选项也会编译视频设备及其 backend，并自动构建库中固定版本的
+FFmpeg/libvpx。视频设备是否实例化仍由 ``my-virtio-video`` 等 machine 属性决定。
+
+启动四 endpoint 的视频 loopback 时，QOM backend 对象的 ``id`` 必须与
+``my-virtio-video-backend`` 相同。下面示例使用 ``loop``，并通过 Linux initramfs
+启动 guest：
+
+.. code-block:: bash
+
+   $ ./build/qemu-system-riscv64 \
+       -M 'xiangshan-kunminghu,generated-dtb=on,my-virtio-video=on,my-virtio-video-backend=loop,my-virtio-devices=video,,video-tx,,video-enc,,video-rx' \
+       -object bosc-video-loopback,id=loop \
+       -m 1G -smp 2 \
+       -bios /path/to/fw_jump.bin \
+       -kernel /path/to/Image -initrd /path/to/initramfs.cpio \
+       -append 'console=ttyS0,115200 earlycon=sbi loglevel=6 rdinit=/init cma=128M' \
+       -display none -serial stdio
+
 没有打开该选项时，运行时请求 ``my-virtio-*=on`` 会直接报错：
 ``my-virtio support is not compiled in; reconfigure QEMU with --enable-my-virtio``。
 

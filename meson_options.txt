@@ -52,9 +52,7 @@ option('modules', type : 'feature', value : 'disabled',
 option('module_upgrades', type : 'boolean', value : false,
        description: 'try to load modules from alternate paths for upgrades')
 option('my_virtio', type : 'feature', value : 'disabled',
-       description: 'my-virtio devices and backend library')
-option('my_virtio_video_backend', type : 'feature', value : 'disabled',
-       description: 'BOSC video endpoints with the bundled generic backend library')
+       description: 'my-virtio devices and backend library, including video')
 option('io_system', type : 'feature', value : 'disabled',
        description: 'io-system C-model library')
 option('io_system_iommu_rtl', type : 'boolean', value : false,

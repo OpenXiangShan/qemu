@@ -1179,7 +1179,7 @@
 ##
 { 'struct': 'BoscVideoLoopbackProperties',
   'data': { '*socket-path': 'str' },
-  'if': 'CONFIG_MY_VIRTIO_VIDEO_BACKEND' }
+  'if': 'CONFIG_MY_VIRTIO' }
 
 ##
 # @ObjectType:
@@ -1200,7 +1200,7 @@
     'authz-pam',
     'authz-simple',
     { 'name': 'bosc-video-loopback',
-      'if': 'CONFIG_MY_VIRTIO_VIDEO_BACKEND',
+      'if': 'CONFIG_MY_VIRTIO',
       'features': [ 'unstable' ] },
     'can-bus',
     { 'name': 'can-host-socketcan',
@@ -1279,7 +1279,7 @@
       'acpi-generic-port':          'AcpiGenericPortProperties',
       'authz-list':                 'AuthZListProperties',
       'bosc-video-loopback':        { 'type': 'BoscVideoLoopbackProperties',
-                                      'if': 'CONFIG_MY_VIRTIO_VIDEO_BACKEND' },
+                                      'if': 'CONFIG_MY_VIRTIO' },
       'authz-listfile':             'AuthZListFileProperties',
       'authz-pam':                  'AuthZPAMProperties',
       'authz-simple':               'AuthZSimpleProperties',
