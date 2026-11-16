@@ -145,7 +145,9 @@ def bosc_mapper_address(segment, mode):
 def config_hash():
     digest = hashlib.sha256()
     paths = [*HERE.glob("*.json"), *HERE.glob("*.py"),
-             *(p for p in (HERE / "checkpoint").rglob("*") if p.is_file() and "__pycache__" not in p.parts)]
+             *(p for name in ("checkpoint", "virtio-video")
+               for p in (HERE / name).rglob("*")
+               if p.is_file() and "__pycache__" not in p.parts)]
     for path in sorted(paths):
         digest.update(str(path.relative_to(HERE)).encode())
         digest.update(path.read_bytes())

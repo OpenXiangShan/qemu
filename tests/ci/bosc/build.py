@@ -21,9 +21,19 @@ LIB_CONFIGURE = [*(v for v in CONFIGURE if v != "--disable-my-virtio"),
                  "--disable-modules", "--disable-opengl", "--disable-rust",
                  "--extra-cflags=-UNDEBUG"]
 
+VIDEO_CONFIGURE = [*(v for v in CONFIGURE if v != "--disable-my-virtio"),
+                   "--enable-my-virtio", "--disable-libqemu"]
+
+
+def case_profile(case):
+    if case["kind"].startswith("libqemu"):
+        return "libqemu"
+    return "video" if case["kind"] == "virtio-video" else "system"
+
 
 def bundle_dir(work, case):
-    return work / ("bundle-libqemu" if case["kind"].startswith("libqemu") else "bundle")
+    profile = case_profile(case)
+    return work / ("bundle" if profile == "system" else "bundle-" + profile)
 
 
 def case_targets(case):
@@ -90,20 +100,20 @@ def doctor(work, cases):
 
 
 def build(work, cases, jobs=8, profile="all"):
-    for name in ("system", "libqemu"):
+    for name in ("system", "libqemu", "video"):
         if profile not in ("all", name):
             continue
-        selected = [c for c in cases if c["kind"].startswith("libqemu") == (name == "libqemu")]
+        selected = [c for c in cases if case_profile(c) == name]
         build_profile(work, selected, jobs, name)
 
 
 def build_profile(work, cases, jobs, profile):
     library = profile == "libqemu"
-    bundle = work / ("bundle-libqemu" if library else "bundle")
+    bundle = work / ("bundle" if profile == "system" else "bundle-" + profile)
     if not cases:
         write_json(bundle / "build.json", {"status": "NOT_SELECTED", "profile": profile})
         return
-    build_dir = work / ("libqemu-build" if library else "qemu-build")
+    build_dir = work / ("qemu-build" if profile == "system" else profile + "-build")
     if build_dir.exists():
         raise ValueError("build directory already exists; use a fresh --work-dir")
     build_dir.mkdir()
@@ -111,10 +121,11 @@ def build_profile(work, cases, jobs, profile):
     env = os.environ.copy()
     env.update({"CCACHE_DIR": str(work / "ccache"),
                 "PIP_CACHE_DIR": str(work / "pip-cache")})
-    options = LIB_CONFIGURE if library else [*CONFIGURE, "--disable-libqemu"]
+    options = {"libqemu": LIB_CONFIGURE, "video": VIDEO_CONFIGURE,
+               "system": [*CONFIGURE, "--disable-libqemu"]}[profile]
     if any(c["kind"] == "checkpoint" for c in cases):
         options = [*options, "--enable-zstd"]
-    prefix = "libqemu-" if library else ""
+    prefix = "" if profile == "system" else profile + "-"
     run_logged([SOURCE / "configure", *options], work / (prefix + "configure.log"),
                cwd=build_dir, env=env, timeout=600)
     targets = list(dict.fromkeys(t for c in cases for t in case_targets(c)))
@@ -159,6 +170,10 @@ def verify_bundle(work, case):
         raise ValueError("missing successful build")
     if case["kind"].startswith("libqemu") and manifest.get("profile") != "libqemu":
         raise ValueError("libqemu requires a library build")
+    if case["kind"] == "virtio-video" and (
+            manifest.get("profile") != "video"
+            or "--enable-my-virtio" not in manifest.get("configure", [])):
+        raise ValueError("virtio-video requires a video-enabled build")
     current = source_identity()
     for key in ("revision", "tracked_diff_sha256", "untracked_sources"):
         if manifest["source"][key] != current[key]:

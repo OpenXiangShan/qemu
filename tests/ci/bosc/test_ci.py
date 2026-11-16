@@ -23,6 +23,159 @@ from dependencies import prepare_dependencies, safe_members
 from live_log import CaseConsole, JobConsole, LINE_CHARS, TAIL_LINES
 
 
+class VideoTests(unittest.TestCase):
+    cases = [c for c in catalog() if c["kind"] == "virtio-video"]
+
+    @staticmethod
+    def linux_log():
+        from video_checks import BOOT, FAULTS, SCENARIOS, SUITE
+        lines = []
+        for boot in range(2):
+            lines.append(BOOT)
+            for index, (fmt, width, height) in enumerate(SCENARIOS):
+                size = width * height * 2 if fmt == "YUYV" else width * height * 3 // 2
+                if fmt == "VP8":
+                    lines += ["ABC_EARLY_A_PASS B_queued=0 input_DQBUF=done",
+                              "ABC_ENCODER_PASS binder_fd_identity=pass independent_A_B=pass"]
+                else:
+                    lines.append("ABC_PASSTHROUGH_PASS binder_fd_identity=pass independent_A_B=pass")
+                lines.append("ABC_TX_PASS binder_fd_identity=pass ownership=pass")
+                lines += [f"ABC_RX session={boot * 5 + index} frame={frame} C={frame % 3} bytesused={size} pixel=pass"
+                          for frame in range(64)]
+                lines.append(f"ABC_LINUX_CASE_PASS format={fmt} width={width} height={height} "
+                             "frames=64 pools=3+3+3 processes=3 binder_hops=2 pixel_id=pass "
+                             "PSNR_Y=35 PSNR_U=inf PSNR_V=40 submitted=64 received=64")
+            lines += ["ABC_FAULT_PASS case=" + name + " evidence=pass" for name in FAULTS]
+            lines += ["ABC_RESTART_PASS after=encoder-cancel,RX-unbind,TX-reset,decode-failure", SUITE]
+        return "\n".join(lines) + "\n"
+
+    def test_selection_schema_and_isolated_build(self):
+        import build
+        from lint_ci import validate_cases
+        specs = assets.read_json(HERE / "images.lock.json")["assets"]
+        validate_cases(self.cases, specs)
+        ids = {c["id"] for c in self.cases}
+        self.assertEqual(len(ids), 6)
+        for name in ("hw/misc/my_virtio_video.c", "hw/misc/bosc_video_backend.c",
+                     "my-virtio-lib/backend/virtio_backend_video.c",
+                     "tests/ci/bosc/virtio-video/run-linux.py", "tests/ci/bosc/video_checks.py"):
+            self.assertTrue(ids.issubset(choose([name])["selected"]))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(ids.issubset(select(Path(tmp))["selected"]))
+        self.assertTrue(ids.isdisjoint(choose(["docs/system/riscv/xiangshan-kunminghu.rst"])["selected"]))
+        self.assertIn("--enable-my-virtio", build.VIDEO_CONFIGURE)
+        self.assertIn("--disable-my-virtio", build.CONFIGURE)
+        with tempfile.TemporaryDirectory() as tmp, patch("build.build_profile") as run:
+            build.build(Path(tmp), [self.cases[0]], profile="video")
+            self.assertEqual(run.call_args.args[1:], ([self.cases[0]], 8, "video"))
+        for changes in ({"tier": "manual"}, {"scenario": "unknown"}, {"assets": ["kernel"]},
+                        {"socket_mode": "other", "scenario": "socket"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_cases([dict(self.cases[0], **changes)], specs)
+
+    def test_pixels_identity_quality_and_ownership_required(self):
+        from video_checks import linux_assertions
+        good = self.linux_log()
+        report = dict(result="PASS", pause_resume="PASS", system_reset="PASS")
+        self.assertEqual(linux_assertions(good, report)["pixel_frames"], 640)
+        for bad in (good.replace("frame=63 ", "frame=62 "),
+                    good.replace("PSNR_Y=35", "PSNR_Y=34.9"),
+                    good.replace("PSNR_Y=35", "PSNR_Y=nan"),
+                    good.replace("ABC_EARLY_A_PASS", "echo ABC_EARLY_A_PASS"),
+                    good.replace("ABC_RX", "echo ABC_RX"),
+                    good.replace("pixel=pass", "pixel=fail", 1),
+                    good.replace("case=RX-no-buffer", "case=other"),
+                    good.replace("ABC_TX_PASS", "ABC_TX_MISSING"),
+                    good + "Kernel panic", good.replace("width=640", "width=320")):
+            with self.subTest(bad=bad[:60]), self.assertRaises(AssertionError):
+                linux_assertions(bad, report)
+        for field in ("result", "pause_resume", "system_reset"):
+            with self.assertRaises(AssertionError):
+                linux_assertions(good, dict(report, **{field: "FAIL"}))
+
+    def test_socket_requires_guest_and_triggered_fixture(self):
+        from video_checks import SOCKET_MODES, socket_assertions
+        for mode in SOCKET_MODES:
+            guest = f"ABC_SOCKET_FAULT_PASS mode={mode} bounded_ms=12\nABC_LINUX_SUITE_PASS scope=socket-fault-only\n"
+            fixture = f"SOCKET_FAULT_TRIGGERED mode={mode} sequence=1 bytes=153600\nSOCKET_FAULT_FIXTURE_PASS\n"
+            if mode in ("timeout", "pending-cancel"):
+                fixture += "SOCKET_ACK_WITHHELD\nSOCKET_PEER_CLOSED\n"
+            report = dict(result="PASS", socket_fault=mode)
+            socket_assertions(guest, fixture, report, mode)
+            for g, f in (("echo " + guest, fixture), (guest, fixture.replace("bytes=153600", "bytes=1")),
+                         (guest, ""), (guest + guest, fixture)):
+                with self.assertRaises(AssertionError):
+                    socket_assertions(g, f, report, mode)
+
+    def test_report_rejects_blank_or_partial_evidence(self):
+        from video_checks import CHECKS
+        for case in self.cases:
+            with self.subTest(case=case["id"]), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                selection = select(work, case_ids=[case["id"]])
+                write_json(work / "results" / case["id"] / "result.json",
+                           dict(id=case["id"], status="PASS", evidence={},
+                                checks=[dict(id=name, status="PASS") for name in CHECKS[case["scenario"]]],
+                                run_id=selection["run_id"], selection_sha256=selection["config_sha256"]))
+                self.assertEqual(aggregate(work, "virtio-video")["status"], "FAIL")
+
+    def test_video_harness_changes_invalidate_selection(self):
+        from common import config_hash
+        path = HERE / "virtio-video/run-linux.py"
+        original = Path.read_bytes
+        before = config_hash()
+        with patch.object(Path, "read_bytes", lambda p: original(p) + (b"changed" if p == path else b"")):
+            self.assertNotEqual(before, config_hash())
+
+    def test_video_group_entrypoint(self):
+        import ci
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "argv", [
+                "ci.py", "select", "--group", "virtio-video", "--work-dir", tmp]):
+            self.assertEqual(ci.main(), 0)
+            selected = assets.read_json(Path(tmp) / "selected-tests.json")
+            self.assertEqual(set(selected["selected"]), {c["id"] for c in self.cases})
+
+    def test_partial_evidence_cannot_pass_report(self):
+        from video_checks import CHECKS, evidence_assertions, linux_assertions
+        case = next(c for c in self.cases if c["scenario"] == "linux")
+        evidence = linux_assertions(self.linux_log(), dict(result="PASS", pause_resume="PASS", system_reset="PASS"))
+        specs = assets.read_json(HERE / "images.lock.json")["assets"]
+        evidence.update(qemu_sha256="a" * 64, logs={"uart.log": "b" * 64},
+                        input_sha256={name: specs[name]["sha256"] for name in case["assets"]})
+        assertions = [dict(id=name, status="PASS") for name in CHECKS["linux"]]
+        evidence_assertions(case, evidence, assertions)
+        for edits in ({"pixel_frames": 639}, {"fault_cases": {}}, {"input_sha256": {}}, {"logs": {}}, {"binder_tx": 9}):
+            with self.assertRaises(ValueError):
+                evidence_assertions(case, dict(evidence, **edits), assertions)
+        for bad in (assertions[:-1], assertions + assertions, [dict(c, status="FAIL") for c in assertions]):
+            with self.assertRaises(ValueError):
+                evidence_assertions(case, evidence, bad)
+
+    def test_video_rejects_disabled_or_tampered_build(self):
+        import build
+        from common import sha256
+        case = self.cases[0]
+        identity = dict(revision="head", tracked_diff_sha256="diff", untracked_sources={})
+        with tempfile.TemporaryDirectory() as tmp, patch("build.source_identity", return_value=identity):
+            work = Path(tmp)
+            bundle = build.bundle_dir(work, case)
+            bundle.mkdir()
+            binary = bundle / "qemu-system-riscv64"
+            binary.write_bytes(b"binary")
+            manifest = dict(status="PASS", profile="video", source=identity,
+                            configure=build.VIDEO_CONFIGURE, files={binary.name: sha256(binary)})
+            write_json(bundle / "build.json", manifest)
+            with patch("build.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "libc")):
+                build.verify_bundle(work, case)
+                binary.write_bytes(b"bad")
+                with self.assertRaisesRegex(ValueError, "artifact hash mismatch"):
+                    build.verify_bundle(work, case)
+            manifest["configure"] = build.CONFIGURE
+            write_json(bundle / "build.json", manifest)
+            with self.assertRaisesRegex(ValueError, "video-enabled"):
+                build.verify_bundle(work, case)
+
+
 class CheckpointTests(unittest.TestCase):
     def test_checkpoint_selection_is_always_manual(self):
         ids = {c["id"] for c in catalog() if c["kind"] == "checkpoint"}
@@ -305,7 +458,7 @@ class SelectionTests(unittest.TestCase):
             diff.assert_called_once_with("base", "head")
             self.assertEqual(result["selected"], ["qtest-pcie", "kmh-linux-1", "kmh-linux-16",
                                                    "kmh-iommu-linux", "kmh-iommu-linux-dual-root"] +
-                             [c["id"] for c in catalog() if c["group"] == "libqemu" and c["tier"] == "mr"])
+                             [c["id"] for c in catalog() if c["group"] in ("libqemu", "virtio-video") and c["tier"] == "mr"])
 
     def test_schedule_ignores_path_filter(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CI_PIPELINE_SOURCE": "schedule"}, clear=True):

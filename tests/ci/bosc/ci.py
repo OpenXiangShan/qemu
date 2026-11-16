@@ -126,8 +126,8 @@ def parser():
     p.add_argument("--case", action="append", help="select explicit local case(s), or filter already selected run cases")
     p.add_argument("--group", choices=sorted({c["group"] for c in catalog()}))
     p.add_argument("--jobs", type=int, default=8)
-    p.add_argument("--profile", choices=("all", "system", "libqemu"), default="all",
-                   help="build only: choose executable/library build (default both as selected)")
+    p.add_argument("--profile", choices=("all", "system", "libqemu", "video"), default="all",
+                   help="build only: choose system/libqemu/video build (default all as selected)")
     return p
 
 
@@ -139,9 +139,10 @@ def main():
         raise ValueError("--jobs must be between 1 and 64")
     if args.group and args.command in ("all", "select"):
         group_cases = [c for c in catalog() if c["group"] == args.group]
-        if args.case or not group_cases or any(c["tier"] != "manual" for c in group_cases):
-            raise ValueError("new --group selection is only supported for a manual-only group; otherwise use --case")
-        # Explicit manual invocation selects the whole group, never automatic impact.
+        if args.case or not group_cases:
+            raise ValueError("select one explicit group or --case IDs, not both")
+        # An explicit group selects all its cases; automatic selection still
+        # excludes manual cases and follows the normal MR/extended policy.
         args.case = [c["id"] for c in group_cases]
     if args.work_dir is None:
         if args.command != "all":

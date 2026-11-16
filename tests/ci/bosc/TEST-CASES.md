@@ -26,10 +26,10 @@
 
 ## 1. 覆盖范围与计数
 
-当前有 **44 个执行单元**：23 个 Linux 配置、1 个 ITGen 配置、4 个 qtest
-可执行文件、16 个 libqemu 用例。qtest 内部共 **32 个子测试**：die/timebase/DDR
-7 个、AXI traffic 4 个、PCIe 9 个、DID mapper 12 个。普通 MR 最多选择
-33 个执行单元，另有 11 个 extended 配置。
+当前有 **50 个自动执行单元**：23 个 Linux 配置、1 个 ITGen 配置、4 个 qtest
+可执行文件、16 个 libqemu 用例、6 个 virtio-video 用例；另有 7 个手动 checkpoint。
+qtest 内部共 **38 个子测试**：die/timebase/DDR 11 个、AXI traffic 4 个、PCIe 11 个、
+DID mapper 12 个。普通 MR 最多选择 39 个执行单元，另有 11 个 extended 配置。
 
 | GitLab job | `--group` | 执行单元数 | 主要覆盖 |
 | --- | --- | ---: | --- |
@@ -40,13 +40,14 @@
 | `bosc:itgen` | `itgen` | 1 | die0 到 die1/hart16 的 APLIC 优先级中断测试 |
 | `bosc:iommu` | `iommu` | 5 | 原生 system IOMMU、Linux NVMe probe、direct DMA 和中断 |
 | `bosc:did-mapper` | `did-mapper` | 9 | debugfs 首次绑定前配置、NVMe direct DMA、故障恢复与各实例隔离 |
+| `bosc:virtio-video` | `virtio-video` | 6 | QOM 生命周期、640 帧回环像素/Binder、pause/reset、四类 socket 故障 |
 | `bosc:libqemu` | `libqemu` | 16 | ABI/生命周期、core/compose API、ROM/reset、并发、guest exit、库模式 Linux |
 
 libqemu 的逐项测试点、PASS、独立构建 job/profile、资产和运行命令见
 [LIBQEMU.md](LIBQEMU.md)。它复用现有固定 release 镜像，覆盖原 machine 和 compose API 从零组装后的
 Linux 启动；组装存储用例从已有内核的 initramfs shell 测试独立磁盘。
 
-边界：本门禁不覆盖 my-virtio、完整 ACPI/UEFI 启动、KVM/M-mode/nested、VFIO、
+边界：my-virtio 仅覆盖 compose blk 与窄配置视频回环；本门禁不覆盖完整 ACPI/UEFI 启动、KVM/M-mode/nested、VFIO、
 cosim/devproxy、RTL/FPGA、直接 generated-DTB MCU 启动，也不包含 ITGen IOMMU
 完整套件。时基 qtest 会检查生成的 ACPI RHCT 字段，但不等于通过 UEFI/ACPI 启动。
 PCIe 测试使用 EDU 或 NVMe；当前没有单独的 ACS 配置空间能力/控制位断言。
@@ -753,3 +754,25 @@ negative case 额外要求明确 cause/DID/实例、未受影响盘持续 I/O �
 
 Checkpoint 用例与逐项断言见 [CHECKPOINT.md](CHECKPOINT.md)。新增 case 在
 `cases.json` 登记，并由 `bosc:checkpoint` 和统一 JUnit 报告收集。
+
+## Virtio-video 统一 CI
+
+视频组全部为 MR 层级，owner=kmh，使用独立的 video profile：开启 my-virtio、
+关闭 libqemu，当前源码构建 `bundle-video/qemu-system-riscv64`。
+GitLab 的 `bosc:build-video`、`bosc:virtio-video` 和最终 `bosc:report` 消费同一选测结果。
+本地使用 `ci.py all --group virtio-video`，按固定锁文件校验 guest 输入。
+
+| Case ID | 限时 | PASS 条件 |
+| --- | ---: | --- |
+| `virtio-video-qom` | 60s | QOM group 8 次创建/删除、pause/resume、正常退出 |
+| `virtio-video-linux` | 600s | 两次五输入启动、10 个有序场景、640 帧实际 RX 像素、PSNR ≥35、两段 Binder FD、A 提前归还、11 项清理/背压各两次、pause/system reset |
+| `virtio-video-socket-bad-ack` | 180s | 客户机观察错误 ACK 失败，fixture 收到完整 153600-byte 负载并发送错误序号 ACK |
+| `virtio-video-socket-disconnect` | 180s | 客户机观察断连，fixture 收到完整负载后关闭 |
+| `virtio-video-socket-timeout` | 180s | 客户机观察超时，fixture 证明完整负载、未 ACK 和对端关闭 |
+| `virtio-video-socket-pending-cancel` | 180s | 待 ACK 取消有界结束，fixture 证明未 ACK 和对端关闭 |
+
+检查拒绝回显、缺帧、重复 frame ID、错误格式、低 PSNR/NaN、缺 Binder/清理证据、
+缺 fixture 触发、panic/WARN 和陈旧 input/harness/result 身份；错误均进入 JSON/JUnit。
+八项固定镜像的来源、JF 发布及空缓存下载证据见 [ASSETS.md](ASSETS.md)，离线布局及构建工具见
+[virtio-video/README.md](virtio-video/README.md)。普通 CI 不运行 guest 构建脚本。
+PPM、自由运行传感器丢帧、视频 IOMMU/packed attachment 和完整 v10 一致性仍不在覆盖范围。

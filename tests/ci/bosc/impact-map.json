@@ -12,6 +12,18 @@
   "rules": [
     {
       "patterns": [
+        "tests/ci/bosc/virtio-video/*",
+        "tests/ci/bosc/video_*.py",
+        "hw/misc/bosc_video_backend.c",
+        "include/hw/misc/bosc_video_backend.h"
+      ],
+      "owners": [
+        "kmh"
+      ],
+      "reason": "KMH virtio-video backend and acceptance workflow"
+    },
+    {
+      "patterns": [
         "tests/ci/bosc/checkpoint*",
         "tests/ci/bosc/checkpoint/*",
         "third_party/kmh-portable-restore/*",
@@ -96,7 +108,7 @@
       "owners": [
         "kmh"
       ],
-      "reason": "KMH platform (optional-device integration remains deferred)"
+      "reason": "KMH platform and my-virtio integration"
     },
     {
       "patterns": [

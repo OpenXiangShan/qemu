@@ -163,9 +163,9 @@ release 升级通过独立制品验证和锁文件 MR，普通 MR 不使用 late
 
 ## 首批覆盖和结果
 
-共 44 个执行单元（含 extended）：原有 9 个 Linux 配置、5 个原生 IOMMU Linux
+共 50 个自动执行单元（含 extended，不含 7 个手动 checkpoint）：原有 9 个 Linux 配置、5 个原生 IOMMU Linux
 配置、9 个 DID mapper Linux 配置、1 个 ITGen、4 个 qtest 可执行文件，以及
-16 个 libqemu 用例；qtest 共 28 个子测试。MR 最多选中 33 个执行单元，
+16 个 libqemu 用例，以及 6 个 virtio-video 用例；qtest 共 38 个子测试。MR 最多选中 39 个执行单元，
 其余 11 个配置属于 extended；具体层级以 cases.json 为准。
 JSON/JUnit 另外保留 qtest 容器结果与 3 个 MCU 已知缺陷断言，不能将行数等同于用例数。
 
@@ -204,7 +204,7 @@ PASS、FAIL、XFAIL、XPASS、NOT_SELECTED 分开统计。选中结果缺失、�
 两种 guest exit 检查、两种四核 KMH Linux boot/API shutdown，以及四种从零组装的
 单核 Linux 拓扑（minimal、blk、NVMe、extended 双盘/profile）。库 profile 启用
 my-virtio；组装存储用例从 RAM shell 执行真实 I/O、完全卸载、fd 关闭和 fsck。
-普通 QEMU 构建显式关闭 libqemu，两个 profile 的来源和 hash 分别校验。
+普通 QEMU 构建显式关闭 libqemu；system、libqemu 和 video 三个 profile 的来源和 hash 分别校验。
 用例表、PASS 条件、配置、复现命令和后续双盘覆盖条件见 [LIBQEMU.md](LIBQEMU.md)。
 
 ## 原生 system IOMMU Linux 门禁
@@ -350,3 +350,26 @@ schedule、默认分支或 `--full` 自动选测。GitLab 点击 `bosc:checkpoin
 详见 [CHECKPOINT.md](CHECKPOINT.md)。Linux checkpoint 镜像已发布到锁文件
 指定的 JF 版本目录，使用现有 JF 下载配置；也可提供锁定 hash 的离线输入。
 发布及下载证据见 [ASSETS.md](ASSETS.md)。
+
+## Virtio-video 专项
+
+Virtio-video 已纳入统一 `ci.py all`，新增 6 个 MR 层级用例：QOM 生命周期、
+双启动/reset 的 Linux 640 帧回环验收，以及四项 socket 故障。KMH/my-virtio
+改动会按统一规则选测，默认本地全量、schedule/default branch 全量均包含视频组。
+`bosc:build-video` 通过 `--enable-my-virtio` 构建独立 `bundle-video`；
+`bosc:virtio-video` 执行测试，`bosc:report` 汇总缺结果、异常退出及验收失败。
+普通 system profile 继续关闭 my-virtio。
+
+只跑视频组：
+
+```sh
+python3 tests/ci/bosc/ci.py all --group virtio-video --jobs 8
+```
+
+普通 CI 使用 `images.lock.json` 中固定的 8 个 video guest 输入，
+不重编 Linux/OpenSBI/workload。八项输入已于 2026-11-16 发布 JF；配置
+`BOSC_CI_JF_BASE_URL`、`BOSC_CI_JF_TOKEN`，内网 HTTP 另需匹配的
+`BOSC_CI_ALLOW_HTTP_ORIGIN`，即可按锁文件下载。离线也可通过
+`--assets-dir` 或 `--asset ID=PATH` 提供精确匹配的输入；缺失/损坏会失败。
+离线布局及独立重建工具见
+[virtio-video/README.md](virtio-video/README.md) 和 [ASSETS.md](ASSETS.md)。

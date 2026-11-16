@@ -145,6 +145,126 @@
       "sha256": "608dcfdbdb4257738a9671df81db141b0db6e4da556d0389ef6b3acb75e0aee9",
       "source": "kmh-bosc-soc-2die32c-litmus-isolcpus16-31-20261015",
       "publication": "metadata-verified-20261021"
+    },
+    "video_kernel": {
+      "path": "qemu-ci/virtio-video/20261107/five-inputs/Image",
+      "size": 29636608,
+      "sha256": "0809d5e5434cd36141f001dce07f0105e9f381c00a0e118ac03d536286b894e7",
+      "publication": "metadata-verified-20261116",
+      "source": "virtio-video-abc-linux-20261107 fixed guest baseline; see ASSETS.md",
+      "source_commits": {
+        "linux": "7d0512e54ee1b43cffc13be973172a91aa906355",
+        "qemu": "eeed0afb7e5a89ee70411d5aa56afe6b2099abca",
+        "opensbi": "c620d76df37e32f4da369ccec6098fc5e4c4b970",
+        "workload-builder": "0259dedee4490749f22201bd3c887c3043a55ae2"
+      },
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/virtio-video/20261107/five-inputs/Image",
+      "publication_note": "Published unchanged 20261107 guest baseline; existing user JF authentication verified metadata; see ASSETS.md for download/run evidence and GitLab boundary."
+    },
+    "video_fw_jump": {
+      "path": "qemu-ci/virtio-video/20261107/five-inputs/fw_jump.bin",
+      "size": 274704,
+      "sha256": "3c50a200fda117033c932639fe154ddbf38385974063d2c555fe3792a4b4753d",
+      "publication": "metadata-verified-20261116",
+      "source": "virtio-video-abc-linux-20261107 fixed guest baseline; see ASSETS.md",
+      "source_commits": {
+        "linux": "7d0512e54ee1b43cffc13be973172a91aa906355",
+        "qemu": "eeed0afb7e5a89ee70411d5aa56afe6b2099abca",
+        "opensbi": "c620d76df37e32f4da369ccec6098fc5e4c4b970",
+        "workload-builder": "0259dedee4490749f22201bd3c887c3043a55ae2"
+      },
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/virtio-video/20261107/five-inputs/fw_jump.bin",
+      "publication_note": "Published unchanged 20261107 guest baseline; existing user JF authentication verified metadata; see ASSETS.md for download/run evidence and GitLab boundary."
+    },
+    "video_dtb": {
+      "path": "qemu-ci/virtio-video/20261107/five-inputs/video-abc.dtb",
+      "size": 27631,
+      "sha256": "4d9d14f6a368411c43e0b6967e5048a300d21810825ec6328069455a06f66ad8",
+      "publication": "metadata-verified-20261116",
+      "source": "virtio-video-abc-linux-20261107 fixed guest baseline; see ASSETS.md",
+      "source_commits": {
+        "linux": "7d0512e54ee1b43cffc13be973172a91aa906355",
+        "qemu": "eeed0afb7e5a89ee70411d5aa56afe6b2099abca",
+        "opensbi": "c620d76df37e32f4da369ccec6098fc5e4c4b970",
+        "workload-builder": "0259dedee4490749f22201bd3c887c3043a55ae2"
+      },
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/virtio-video/20261107/five-inputs/video-abc.dtb",
+      "publication_note": "Published unchanged 20261107 guest baseline; existing user JF authentication verified metadata; see ASSETS.md for download/run evidence and GitLab boundary."
+    },
+    "video_rootfs": {
+      "path": "qemu-ci/virtio-video/20261107/five-inputs/rootfs.ext4",
+      "size": 16777216,
+      "sha256": "fe094aa718a66f37d98ce1139efbe0a996832dd6ebc2c95a85995359f528760f",
+      "publication": "metadata-verified-20261116",
+      "source": "virtio-video-abc-linux-20261107 fixed guest baseline; see ASSETS.md",
+      "source_commits": {
+        "linux": "7d0512e54ee1b43cffc13be973172a91aa906355",
+        "qemu": "eeed0afb7e5a89ee70411d5aa56afe6b2099abca",
+        "opensbi": "c620d76df37e32f4da369ccec6098fc5e4c4b970",
+        "workload-builder": "0259dedee4490749f22201bd3c887c3043a55ae2"
+      },
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/virtio-video/20261107/five-inputs/rootfs.ext4",
+      "publication_note": "Published unchanged 20261107 guest baseline; existing user JF authentication verified metadata; see ASSETS.md for download/run evidence and GitLab boundary."
+    },
+    "video_workload": {
+      "path": "qemu-ci/virtio-video/20261107/five-inputs/workload.ext4",
+      "size": 69861376,
+      "sha256": "0b6bd9e5f116847fcdc95691aa83898f1f1006036e7135fa472774ac763f8042",
+      "publication": "metadata-verified-20261116",
+      "source": "virtio-video-abc-linux-20261107 fixed guest baseline; see ASSETS.md",
+      "source_commits": {
+        "linux": "7d0512e54ee1b43cffc13be973172a91aa906355",
+        "qemu": "eeed0afb7e5a89ee70411d5aa56afe6b2099abca",
+        "opensbi": "c620d76df37e32f4da369ccec6098fc5e4c4b970",
+        "workload-builder": "0259dedee4490749f22201bd3c887c3043a55ae2"
+      },
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/virtio-video/20261107/five-inputs/workload.ext4",
+      "publication_note": "Published unchanged 20261107 guest baseline; existing user JF authentication verified metadata; see ASSETS.md for download/run evidence and GitLab boundary."
+    },
+    "video_trigger": {
+      "path": "qemu-ci/virtio-video/20261107/five-inputs/trigger.info",
+      "size": 79,
+      "sha256": "d73e4779d7b58aa6d26e2402a2a646c66591f9ac5790947fee7c795f47e937df",
+      "publication": "metadata-verified-20261116",
+      "source": "virtio-video-abc-linux-20261107 fixed guest baseline; see ASSETS.md",
+      "source_commits": {
+        "linux": "7d0512e54ee1b43cffc13be973172a91aa906355",
+        "qemu": "eeed0afb7e5a89ee70411d5aa56afe6b2099abca",
+        "opensbi": "c620d76df37e32f4da369ccec6098fc5e4c4b970",
+        "workload-builder": "0259dedee4490749f22201bd3c887c3043a55ae2"
+      },
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/virtio-video/20261107/five-inputs/trigger.info",
+      "publication_note": "Published unchanged 20261107 guest baseline; existing user JF authentication verified metadata; see ASSETS.md for download/run evidence and GitLab boundary."
+    },
+    "video_socket_firmware": {
+      "path": "qemu-ci/virtio-video/20261107/socket/fw_dynamic.bin",
+      "size": 274704,
+      "sha256": "49e07517f6809a1482568de45be76b21fb4bfdf209bc8d4a2e445db7f170aa6a",
+      "publication": "metadata-verified-20261116",
+      "source": "virtio-video-abc-linux-20261107 fixed guest baseline; see ASSETS.md",
+      "source_commits": {
+        "linux": "7d0512e54ee1b43cffc13be973172a91aa906355",
+        "qemu": "eeed0afb7e5a89ee70411d5aa56afe6b2099abca",
+        "opensbi": "c620d76df37e32f4da369ccec6098fc5e4c4b970",
+        "workload-builder": "0259dedee4490749f22201bd3c887c3043a55ae2"
+      },
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/virtio-video/20261107/socket/fw_dynamic.bin",
+      "publication_note": "Published unchanged 20261107 guest baseline; existing user JF authentication verified metadata; see ASSETS.md for download/run evidence and GitLab boundary."
+    },
+    "video_socket_initrd": {
+      "path": "qemu-ci/virtio-video/20261107/socket/initramfs.cpio",
+      "size": 776192,
+      "sha256": "2acea76449ddf3220ab594be9e37a0e972eccfe7364ce38adf703c1a17f7a2ef",
+      "publication": "metadata-verified-20261116",
+      "source": "virtio-video-abc-linux-20261107 fixed guest baseline; see ASSETS.md",
+      "source_commits": {
+        "linux": "7d0512e54ee1b43cffc13be973172a91aa906355",
+        "qemu": "eeed0afb7e5a89ee70411d5aa56afe6b2099abca",
+        "opensbi": "c620d76df37e32f4da369ccec6098fc5e4c4b970",
+        "workload-builder": "0259dedee4490749f22201bd3c887c3043a55ae2"
+      },
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/virtio-video/20261107/socket/initramfs.cpio",
+      "publication_note": "Published unchanged 20261107 guest baseline; existing user JF authentication verified metadata; see ASSETS.md for download/run evidence and GitLab boundary."
     }
   }
 }

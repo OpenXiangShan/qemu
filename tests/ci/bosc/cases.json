@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "deferred": [
-    "my-virtio beyond compose Linux blk",
+    "my-virtio beyond compose Linux blk and the narrow virtio-video loopback profile",
     "ACPI/UEFI boot",
     "KVM/M-mode/nested",
     "VFIO",
@@ -868,6 +868,93 @@
         "iommu_kernel",
         "rootfs"
       ]
+    },
+    {
+      "id": "virtio-video-qom",
+      "scenario": "qom",
+      "timeout": 60,
+      "assets": [],
+      "kind": "virtio-video",
+      "group": "virtio-video",
+      "owner": "kmh",
+      "tier": "mr"
+    },
+    {
+      "id": "virtio-video-linux",
+      "scenario": "linux",
+      "timeout": 600,
+      "assets": [
+        "video_kernel",
+        "video_fw_jump",
+        "video_dtb",
+        "video_rootfs",
+        "video_workload",
+        "video_trigger"
+      ],
+      "kind": "virtio-video",
+      "group": "virtio-video",
+      "owner": "kmh",
+      "tier": "mr"
+    },
+    {
+      "id": "virtio-video-socket-bad-ack",
+      "scenario": "socket",
+      "socket_mode": "bad-ack",
+      "timeout": 180,
+      "assets": [
+        "video_kernel",
+        "video_socket_firmware",
+        "video_socket_initrd"
+      ],
+      "kind": "virtio-video",
+      "group": "virtio-video",
+      "owner": "kmh",
+      "tier": "mr"
+    },
+    {
+      "id": "virtio-video-socket-disconnect",
+      "scenario": "socket",
+      "socket_mode": "disconnect",
+      "timeout": 180,
+      "assets": [
+        "video_kernel",
+        "video_socket_firmware",
+        "video_socket_initrd"
+      ],
+      "kind": "virtio-video",
+      "group": "virtio-video",
+      "owner": "kmh",
+      "tier": "mr"
+    },
+    {
+      "id": "virtio-video-socket-timeout",
+      "scenario": "socket",
+      "socket_mode": "timeout",
+      "timeout": 180,
+      "assets": [
+        "video_kernel",
+        "video_socket_firmware",
+        "video_socket_initrd"
+      ],
+      "kind": "virtio-video",
+      "group": "virtio-video",
+      "owner": "kmh",
+      "tier": "mr"
+    },
+    {
+      "id": "virtio-video-socket-pending-cancel",
+      "scenario": "socket",
+      "socket_mode": "pending-cancel",
+      "timeout": 180,
+      "assets": [
+        "video_kernel",
+        "video_socket_firmware",
+        "video_socket_initrd"
+      ],
+      "kind": "virtio-video",
+      "group": "virtio-video",
+      "owner": "kmh",
+      "tier": "mr"
     },
     {
       "id": "bosc-checkpoint-v2",

@@ -36,6 +36,18 @@ def validate_cases(cases, assets):
             raise ValueError(f"invalid case tier: {case['id']}")
         if not set(case["assets"]).issubset(assets):
             raise ValueError(f"unknown asset in {case['id']}")
+        if case["kind"] == "virtio-video":
+            from video_checks import CHECKS, SOCKET_MODES
+            scenario = case.get("scenario")
+            required = ({"video_kernel", "video_fw_jump", "video_dtb", "video_rootfs",
+                         "video_workload", "video_trigger"} if scenario == "linux" else
+                        {"video_kernel", "video_socket_firmware", "video_socket_initrd"}
+                        if scenario == "socket" else set())
+            if (scenario not in CHECKS or case["group"] != "virtio-video" or case["owner"] != "kmh"
+                    or case["tier"] != "mr" or set(case["assets"]) != required
+                    or case["timeout"] < {"qom": 60, "linux": 600, "socket": 180}.get(scenario, 0)
+                    or scenario == "socket" and case.get("socket_mode") not in SOCKET_MODES):
+                raise ValueError("invalid virtio-video case/assets: " + case["id"])
         if case["kind"] == "checkpoint":
             from checkpoint_checks import EXPECTED
             scenario = case.get("scenario")
@@ -161,6 +173,9 @@ def main():
         raise ValueError("final report must consume libqemu build and results")
     if config["bosc:libqemu"]["dependencies"] != ["bosc:check", "bosc:build-libqemu"]:
         raise ValueError("libqemu job must consume its separate library bundle")
+    if (config["bosc:virtio-video"]["dependencies"] != ["bosc:check", "bosc:build-video"]
+            or not {"bosc:build-video", "bosc:virtio-video"}.issubset(config["bosc:report"]["dependencies"])):
+        raise ValueError("video jobs/report must consume the separate video build and results")
     checkpoint = config["bosc:checkpoint"]
     if (checkpoint.get("when") != "manual" or checkpoint.get("dependencies") != []
             or checkpoint.get("needs") != []

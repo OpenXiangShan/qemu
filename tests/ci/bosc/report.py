@@ -26,6 +26,9 @@ def aggregate(work, group=None):
             if result["status"] not in ("PASS", "FAIL"):
                 raise ValueError("invalid case status")
             if result["status"] == "PASS":
+                if case["kind"] == "virtio-video":
+                    from video_checks import evidence_assertions
+                    evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
                 if case["kind"] == "checkpoint":
                     from checkpoint_checks import evidence_assertions
                     evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
@@ -74,6 +77,9 @@ def aggregate(work, group=None):
     library_manifest = work / "bundle-libqemu/build.json"
     if library_manifest.exists():
         report["libqemu_build"] = read_json(library_manifest)
+    video_manifest = work / "bundle-video/build.json"
+    if video_manifest.exists():
+        report["video_build"] = read_json(video_manifest)
     report["counting_note"] = "Counts include qtest executable containers AND their subtests; MCU count assertions are separate. Consult the selected case manifest for MR/extended coverage."
     report_dir = work / "reports" / (group or "all")
     write_json(report_dir / "summary.json", report)

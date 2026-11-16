@@ -4,7 +4,7 @@
 六个文件；release 三项复用现有正式文件，其他三项新上传。
 随后从空缓存下载全部六项，在独立 checkout 构建 QEMU 并通过第一阶段全量验证。
 CI 本身仍只有读取接口，不执行上传或固件构建。
-当前锁文件包含十四项输入，按选中用例取用；其中五项 checkpoint 输入仅在手动运行时使用。
+当前锁文件包含二十二项输入，按选中用例取用；其中五项 checkpoint 输入仅在手动运行时使用。
 
 2026-10-27 的 APP 中断修复镜像由干净 Linux 提交
 `867b35c450d24d5cde20bcf9f1cc0b135fc872d9` 构建，工具链仍为
@@ -54,6 +54,7 @@ JF 根地址：`http://10.13.18.1:8082/artifactory/`。
 | IOMMU/compose Linux Image | `hejian-workspace/guoyaxing/qemu-ci/linux/iommu/20261027/867b35c450d2/` |
 | DID mapper Image 与配套 NVMe 模块 | `hejian-workspace/guoyaxing/qemu-ci/linux/did-mapper/20261027/867b35c450d2/` |
 | Checkpoint 五项输入、源码和验证记录 | `hejian-workspace/guoyaxing/qemu-ci/checkpoint/2die32c-20261019/` |
+| Virtio-video 八项 guest 输入、源码和验证记录 | `hejian-workspace/guoyaxing/qemu-ci/virtio-video/20261107/` |
 | 固定构建依赖源码 tar | `hejian-workspace/guoyaxing/qemu-ci/native-deps/` |
 
 发布索引目录为 `hejian-workspace/guoyaxing/qemu-ci/baselines/` 下的
@@ -196,3 +197,41 @@ CI 下载/执行分开记录。使用已有用户 JF 认证不证明 GitLab 专�
 
 固件制品准备脚本为 `checkpoint/prepare-firmware.py`，要求显式传入
 `--opensbi`。普通 CI 不调用它、不重编 OpenSBI，也不会自动发布制品。
+
+## Virtio-video 固定 guest 输入（2026-11-16 已发布 JF）
+
+`video_kernel`、`video_fw_jump`、`video_dtb`、`video_rootfs`、`video_workload`、
+`video_trigger` 来自已验收的 `virtio-video-abc-linux-20261107/bundle/inputs/`；
+`video_socket_firmware`、`video_socket_initrd` 来自同基线的 `socket-faults/`。
+按当前文件重算 size/SHA256，并与原五输入包 manifest 对照，锁入 `images.lock.json`。
+制品本身与历史运行日志均不提交进 Git；新 CI 总是构建当前 QEMU 并重跑。
+
+来源：Linux `7d0512e54ee1b43cffc13be973172a91aa906355`，
+OpenSBI `c620d76df37e32f4da369ccec6098fc5e4c4b970`，
+workload-builder `0259dedee4490749f22201bd3c887c3043a55ae2`。
+原构建命令与 manifest 位于 workspace
+`test-artifacts/virtio-video-abc-linux-20261107/REPORT.md` 和 `bundle/provenance.json`。
+
+离线目录以 `qemu-ci/virtio-video/20261107/` 为前缀：`five-inputs/` 放置
+`Image`、`fw_jump.bin`、`video-abc.dtb`、`rootfs.ext4`、`workload.ext4`、
+`trigger.info`；`socket/` 放置 `fw_dynamic.bin` 和 `initramfs.cpio`。
+通过 `--assets-dir` 提供该目录的上级根，或用八项 `--asset ID=PATH` 映射。
+
+八项输入已发布到上表 video 版本目录；`jf_path` 指向实际远端位置，原离线
+`path`、size/SHA256 和 guest 字节均保持不变。发布前检查全部目标不存在，
+上传后逐项核验 JF metadata。CI 按锁文件下载，缺失或损坏直接失败。
+
+同目录 `source-evidence.tar.gz` 保存上述三个准确 commit 的源码及许可证、
+原始配置、编译器、应用源码哈希、构建命令/日志和历史验收记录。原始
+`repository-state.json` 中的 workload-builder 脏文件记录一并保留；准确 commit
+归档不冒充完整 dirty 工作树快照。未保留的原 vmlinux、固件 ELF/map 不做补造。
+归档内的历史 QEMU 信息和发布前本地 CI 记录不作为本轮下载或新流水线证明。
+
+本次发布、空缓存下载及当前源码视频组重跑的证据位于 workspace
+`test-artifacts/virtio-video-jf-publish-20261116/`：
+`publish-inputs.published.json` 记录远端 metadata，
+`cold-download/asset-evidence/virtio-video.json` 记录八项 `jf-verified` 来源，
+`run/reports/virtio-video/` 保存六个用例及其验收断言。来源归档、两份锁文件、
+manifest、SHA256SUMS 和本轮验证索引也在同一 JF 版本目录发布。
+下载使用现有用户 JF 认证；GitLab 专用只读 token 和线上 pipeline 尚未验收。
+旧 pipeline 重试仍使用旧锁文件，须在包含本次锁文件的新提交上运行。

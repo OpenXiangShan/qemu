@@ -79,6 +79,25 @@ bosc:build-libqemu:
       - build/ci/pipeline/asset-evidence/
       - build/ci/pipeline/stage-errors/
 
+bosc:build-video:
+  stage: build
+  timeout: 80m
+  dependencies: ["bosc:check"]
+  script:
+    - python3 tests/ci/bosc/ci.py doctor --work-dir "$BOSC_CI_WORK" --group virtio-video
+    - python3 tests/ci/bosc/ci.py build --work-dir "$BOSC_CI_WORK" --group virtio-video --profile video --jobs "$BOSC_CI_JOBS"
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - build/ci/pipeline/bundle-video/
+      - build/ci/pipeline/video-configure.log*
+      - build/ci/pipeline/video-build.log*
+      - build/ci/pipeline/doctor.json
+      - build/ci/pipeline/native-dependencies.json
+      - build/ci/pipeline/asset-evidence/
+      - build/ci/pipeline/stage-errors/
+
 .bosc:test:
   stage: test
   timeout: 45m
@@ -166,11 +185,17 @@ bosc:libqemu:
   variables:
     BOSC_CI_GROUP: libqemu
 
+bosc:virtio-video:
+  extends: .bosc:test
+  dependencies: ["bosc:check", "bosc:build-video"]
+  variables:
+    BOSC_CI_GROUP: virtio-video
+
 bosc:report:
   stage: report
   timeout: 10m
   when: always
-  dependencies: ["bosc:check", "bosc:build", "bosc:build-libqemu", "bosc:qtest", "bosc:kmh-linux", "bosc:ddr", "bosc:mcu", "bosc:itgen", "bosc:iommu", "bosc:did-mapper", "bosc:libqemu"]
+  dependencies: ["bosc:check", "bosc:build", "bosc:build-libqemu", "bosc:build-video", "bosc:qtest", "bosc:kmh-linux", "bosc:ddr", "bosc:mcu", "bosc:itgen", "bosc:iommu", "bosc:did-mapper", "bosc:libqemu", "bosc:virtio-video"]
   script:
     - python3 tests/ci/bosc/ci.py report --work-dir "$BOSC_CI_WORK"
   artifacts:
