@@ -1825,8 +1825,8 @@ static void xiangshan_kmh_machine_init(MachineState *machine)
     s->checkpoint_machine_done.notify = xiangshan_kmh_checkpoint_machine_done;
     qemu_add_machine_init_done_notifier(&s->checkpoint_machine_done);
     if ((s->checkpoint_load || s->checkpoint_path || s->checkpoint_interval) &&
-        (kvm_enabled() || machine->smp.cpus != 1)) {
-        error_report("xiangshan-kunminghu checkpointing requires TCG and -smp 1");
+        (kvm_enabled() || machine->smp.cpus < 1 || machine->smp.cpus > 16)) {
+        error_report("xiangshan-kunminghu checkpointing requires TCG and 1..16 contiguous harts");
         exit(1);
     }
 

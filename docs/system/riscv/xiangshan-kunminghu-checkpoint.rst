@@ -14,11 +14,13 @@ record ABI，平台 ID 为 ``0x33564d4b``。文件是完整 DDR 的单个 Zstd f
 #. 宿主装载 DDR，校验目录、内嵌固件和 backing image，创建新的 virtio 后端，
    导入 virtio 协议状态。此时 CPU 尚未执行。
 #. CPU 从 ``0x80000000`` 执行镜像内入口和固件，先还原被入口覆盖的原始
-   64 字节，再通过真实 MMIO/CSR 指令恢复 UART、APLIC、IMSIC、CLINT、
-   CPU GPR/FPR/vector/CSR，最后执行 ``mret`` 返回保存的 U/S 上下文。
+   64 字节（所有 hart 先通过 barrier，固定 leader 为 hart0），再通过真实
+   MMIO/CSR 指令恢复 UART、APLIC、IMSIC、CLINT、CPU GPR/FPR/vector/CSR，
+   最后执行 ``mret`` 返回保存的 U/S 上下文。
 
 QEMU 不回填 AIA/timer 或修补返回后的 CSR，也不重注入外部 stub。恢复完成的
-观察回调只维护指令统计。XSV 可以直接执行同一镜像，只有 virtio 的协议状态
+逐核观察回调只维护指令统计与原子完成 bitmap；全部 hart 返回保存上下文后
+才允许再次制片。XSV 可以直接执行同一镜像，只有 virtio 的协议状态
 由 ``lib/dpi_modules`` 的启动前入口导入；普通 DMA 仍经过珠江。
 
 内存布局
@@ -43,15 +45,15 @@ CRC32C 使用初始值 0、最终异或 ``0xffffffff``，与 BOSC native-v3 一�
 限制与制片
 ----------
 
-当前支持 TCG、单 hart、VLEN=128、至少 512 MiB DDR，保存点必须为非虚拟化
-U/S 态。virtio 首轮支持单个、无 IOMMU 的 my-virtio-blk；请求必须完成且中断
-已应答。UART 必须静默，APLIC/IMSIC 不得有 pending 中断；活跃 VS interrupt
+当前支持 TCG、1～16 个连续 hart（从 hart0 开始）、每核 VLEN=128、至少
+512 MiB DDR；所有 hart 的保存点必须为非虚拟化 U/S 态。virtio 首轮支持单个、
+无 IOMMU 的 my-virtio-blk；请求必须完成且中断已应答。UART 必须静默，APLIC/IMSIC 不得有 pending 中断；活跃 VS interrupt
 file 不支持。不能把未覆盖的外设运行状态视为已保存。
 
 支持 marker ``0x0000006b``、指令 interval，以及 QMP
 ``x-xiangshan-checkpoint-save``。marker 保存的是下一条指令的位置；interval 在
-指令计数达到阈值后的 TB 边界尝试保存，并非精确退休指令计数。保存时停住 CPU、
-排空 BH、屏蔽 doorbell、确认设备静默，再写入 portable 状态。完整 DDR 压缩到
+hart0 指令计数达到阈值后的 TB 边界尝试保存，并非精确退休指令计数。
+保存时停住全部 vCPU、排空 BH、屏蔽 doorbell、确认设备静默，再写入 portable 状态。完整 DDR 压缩到
 临时文件，fsync 后 rename。入口和固件只覆盖输出流，正常运行的原内存不会被
 替换，因此支持保存后继续运行和再次制片。
 
@@ -148,6 +150,11 @@ QMP 命令返回后保存已完成。默认 ``checkpoint-exit=on`` 会让 QEMU �
      -M xiangshan-kunminghu,generated-dtb=off,my-virtio-blk=on,my-virtio-devices=blk,my-virtio-blk-image=disk-copy.raw \
      -accel tcg -cpu xiangshan-kunminghu -smp 1 -m 512M \
      -bios checkpoint.zst -nographic -monitor none
+
+多核制片与恢复均使用相同的 ``-smp N``；例如双核用 ``-smp 2 -bios checkpoint.zst``。
+目录记录核数、连续 bitmap、hart0 leader 和 1 MiB record 步长；恢复逐核校验
+ABI、VLEN、hart ID 和模式。已有单核 native-v3 切片继续使用 ``-smp 1``。
+共享 mtime 只采样一次，每核分别保存 msip 和 mtimecmp。
 
 也支持 ``checkpoint-load=FILE,-bios none``，该接口接受 Zstd 或完整 raw DDR。
 不要重新传入原固件、kernel、rootfs、DTB 或 workload。每次恢复使用 checkpoint

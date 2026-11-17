@@ -143,8 +143,9 @@ static void kmh_native_encode(XiangshanKmhState *s, uint8_t *dir,
     put_le32(dir + 52, 1);
     put_le32(dir + 56, 1);
     put_le32(dir + 60, 1);
-    put_le32(dir + 64, 1);
-    put_le64(dir + 72, 1);
+    put_le32(dir + 64, kmh_cpt.active_hart_count);
+    put_le32(dir + 68, 0);
+    put_le64(dir + 72, kmh_cpt.active_hart_mask);
     put_le32(dir + 80, 1);
     put_le64(dir + 96, kmh_cpt.cpu_state_base);
     put_le64(dir + 104, KMH_CPU_STATE_SIZE);
