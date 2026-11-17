@@ -781,6 +781,8 @@ PPM、自由运行传感器丢帧、视频 IOMMU/packed attachment 和完整 v10
 
 `kmh-checkpoint-cpu`、`kmh-checkpoint-blk`、`kmh-checkpoint-invalid` 和
 `kmh-checkpoint-linux-ext4` 注册在 `kmh-checkpoint` 组，由独立
-`bosc:kmh-checkpoint` 手动 job 执行，不参与普通自动选测。四项分别有
-7、8、11、9 个必需子检查；缺失、重复、错误结果或来源不匹配均失败。
+`bosc:kmh-checkpoint` 手动 job 执行，不参与普通自动选测。另有四个 `-dual`
+双核用例和 `kmh-checkpoint-cpu-16`，共九项。四类基础场景分别有
+7、8、22、9 个必需子检查，16 核 CPU 场景有 2 个，共 94 个子检查。
+缺失、重复、错误结果或来源不匹配均失败。
 用例步骤、PASS 条件、构建及 JF 输入见 [KMH-CHECKPOINT.md](KMH-CHECKPOINT.md)。

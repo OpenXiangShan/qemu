@@ -377,7 +377,8 @@ python3 tests/ci/bosc/ci.py all --group virtio-video --jobs 8
 ## Kunminghu checkpoint 专项
 
 新增 `kmh-checkpoint` 组，包含 CPU/平台、virtio-blk 队列、错误输入和 Linux
-ext4 四个手动用例。GitLab 点击 `bosc:kmh-checkpoint`，或本地执行：
+ext4 四个单核用例、四个对应的双核用例，以及 16 核 CPU 短冒烟（共九个手动用例）。
+GitLab 点击 `bosc:kmh-checkpoint`，或本地执行：
 
 ```sh
 python3 tests/ci/bosc/ci.py all --group kmh-checkpoint --jobs 8

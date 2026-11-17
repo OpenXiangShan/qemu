@@ -52,7 +52,7 @@ def validate_cases(cases, assets):
             from kmh_checkpoint_checks import ASSETS, EXPECTED
             if (case["owner"] != "kmh" or case["group"] != "kmh-checkpoint"
                     or case.get("scenario") not in EXPECTED or case["tier"] != "manual"
-                    or case["timeout"] < 120
+                    or case["timeout"] < 120 or case.get("harts", 1) not in (1, 2, 16)
                     or set(case["assets"]) != (ASSETS if case["scenario"] == "linux-ext4" else set())):
                 raise ValueError("invalid Kunminghu checkpoint scenario/assets: " + case["id"])
         if case["kind"] == "checkpoint":

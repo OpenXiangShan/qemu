@@ -35,10 +35,12 @@ class KunminghuRun(CheckpointRun):
         self.bundle = bundle_dir(work, case)
         self.binary = self.bundle / "qemu-system-riscv64"
         self.fixtures = self.bundle / "kmh-checkpoint"
+        self.harts = case.get("harts", 1)
+        self.suffix = "-dual" if self.harts == 2 else ""
 
     def command(self, props="", mode="single", ram="512M", extra=()):
         return [str(self.binary), "-M", "xiangshan-kunminghu,dw-pcie=off,iommu-sys=off" + props,
-                "-accel", "tcg", "-cpu", "xiangshan-kunminghu", "-smp", "1", "-m", ram,
+                "-accel", "tcg", "-cpu", "xiangshan-kunminghu", "-smp", str(self.harts), "-m", ram,
                 "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",
                 "-semihosting-config", "enable=on,target=native",
                 "-L", str(self.bundle / "share/qemu"), *map(str, extra)]
@@ -55,7 +57,7 @@ class KunminghuRun(CheckpointRun):
     def cpu_create(self, name, fixture, props=""):
         image = self.scratch / (name + ".zst")
         text = self.run(name + "-create", self.command(",generated-dtb=off,checkpoint-path=" + str(image) + props,
-                        extra=["-bios", "none", "-kernel", self.fixtures / (fixture + ".elf")]))
+                        extra=["-bios", "none", "-kernel", self.fixtures / (fixture + self.suffix + ".elf")]))
         validate_log(text, ["portable checkpoint committed"], ["KMH_CPU_PASS"])
         if not image.is_file():
             raise AssertionError("checkpoint output missing")
@@ -70,7 +72,7 @@ class KunminghuRun(CheckpointRun):
         disk.write_bytes(SEED[:512] + bytes(1024**2 - 512))
         image = self.scratch / "blk.zst"
         text = self.run("blk-create", self.command(self.blk_props(disk) + ",generated-dtb=off,checkpoint-path=" + str(image),
-                        extra=["-bios", self.fixtures / "blk.bin"]))
+                        extra=["-bios", self.fixtures / ("blk" + self.suffix + ".bin")]))
         validate_log(text, ["CPT_READY", "doorbells blocked; my-virtio inflight = 0", "portable checkpoint committed"],
                      ["CPT_BLK_PASS"])
         return image, disk
@@ -87,10 +89,19 @@ class KunminghuRun(CheckpointRun):
             stream.seek(DIRECTORY)
             header = stream.read(192)
             magic, version, size, platform, harts, count, total = struct.unpack_from("<Q6I", header)
-            if (magic, version, size, platform, harts, count) != (0x31545043484d4b58, 3, 192, 0x33564d4b, 1, 3):
+            if (magic, version, size, platform, harts, count) != (0x31545043484d4b58, 3, 192, 0x33564d4b, self.harts, 3):
                 raise AssertionError("wrong portable native-v3 directory")
             if not 192 + count * 32 <= total <= 4 * 1024**2:
                 raise AssertionError("invalid portable directory bounds")
+            if (struct.unpack_from("<IIQ", header, 64) != (self.harts, 0, (1 << self.harts) - 1)
+                    or struct.unpack_from("<QQQ", header, 96) != (0x80000000 + RAM - 64 * 1024**2,
+                                                                 1024**2, 64 * 1024**2)):
+                raise AssertionError("wrong CPU record topology/layout")
+            for hart in range(self.harts):
+                stream.seek(RAM - 64 * 1024**2 + hart * 1024**2 + 0xECDE0)
+                abi, vlen, _, _, _, _, saved_hart = struct.unpack("<IIQQQQQ", stream.read(48))
+                if (abi, vlen, saved_hart) != (2, 16, hart):
+                    raise AssertionError("wrong per-hart CPU record")
             stream.seek(DIRECTORY + 192)
             entries = [struct.unpack("<IIQQII", stream.read(32)) for _ in range(count)]
             if [e[0] for e in entries] != [5, 2, 3]:
@@ -103,18 +114,20 @@ class KunminghuRun(CheckpointRun):
             if (struct.unpack_from("<IIQ", identity) != (0x31474d49, 1, disk.stat().st_size)
                     or identity[16:] != bytes.fromhex(sha256(disk))):
                 raise AssertionError("portable backing identity mismatch")
+        self.data["harts"] = self.harts
         self.data["portable_sections"] = [5, 2, 3]
         # Record explicit protocol sections; no QEMU object serializer is involved.
         write_json(self.directory / "native-directory.json", {"platform": platform, "version": version,
                    "header_bytes": size, "sections": [list(e) for e in entries], "backing_sha256": identity[16:].hex()})
 
-    def qmp_save(self, paused=False):
-        image = self.scratch / "qmp.zst"
+    def qmp_save(self, paused=False, fixture="qmp", expected_error=None):
+        label = "qmp-" + ("reset" if paused else fixture)
+        image = self.scratch / (label + ".zst")
         with tempfile.TemporaryDirectory(prefix=".kmh-cpt-", dir=SOURCE.parent) as tmp:
             address = Path(tmp) / "qmp.sock"
             extra = ["-qmp", f"unix:{address},server=on,wait=off", "-bios", "none"]
-            extra += ["-S"] if paused else ["-kernel", self.fixtures / "qmp.elf"]
-            with self.running("qmp-create", self.command(",generated-dtb=off,checkpoint-marker=off,checkpoint-path=" + str(image),
+            extra += ["-S"] if paused else ["-kernel", self.fixtures / (fixture + self.suffix + ".elf")]
+            with self.running(label + "-create", self.command(",generated-dtb=off,checkpoint-marker=off,checkpoint-path=" + str(image),
                                                        extra=extra)) as (proc, text):
                 while not address.exists() or (not paused and "CHECKPOINT_QMP_READY" not in text()):
                     if proc.poll() is not None:
@@ -129,7 +142,7 @@ class KunminghuRun(CheckpointRun):
                         replies = []
                         commands = [{"execute": "qmp_capabilities"}, {"execute": "x-xiangshan-checkpoint-save",
                                     "arguments": {"path": str(image)}}]
-                        if paused:
+                        if paused or expected_error:
                             commands.append({"execute": "quit"})
                         for index, command in enumerate(commands):
                             stream.write(json.dumps(dict(command, id=index)).encode() + b"\n")
@@ -141,9 +154,9 @@ class KunminghuRun(CheckpointRun):
                                 if response.get("id") == index:
                                     replies.append(response)
                                     break
-                        write_json(self.directory / "qmp-replies.json", replies)
-                        if paused:
-                            if "nonvirtualized U/S mode" not in str(replies[1].get("error")) or image.exists():
+                        write_json(self.directory / (label + "-replies.json"), replies)
+                        if paused or expected_error:
+                            if (expected_error or "nonvirtualized U/S mode") not in str(replies[1].get("error")) or image.exists():
                                 raise AssertionError("M-mode save must be rejected")
                         elif any("error" in response for response in replies):
                             raise AssertionError("QMP checkpoint request failed")
@@ -153,7 +166,7 @@ class KunminghuRun(CheckpointRun):
 
     def cpu(self):
         text = self.run("cpu-baseline", self.command(",generated-dtb=off", extra=["-bios", "none",
-                         "-kernel", self.fixtures / "cpu-baseline.elf"]))
+                         "-kernel", self.fixtures / ("cpu-baseline" + self.suffix + ".elf")]))
         validate_log(text, ["KMH_CPU_PASS"])
         self.check("baseline")
         for priv in ("s", "u"):
@@ -161,7 +174,7 @@ class KunminghuRun(CheckpointRun):
             validate_log(self.restore("cpu-" + priv + "-restore", image), ["KMH_CPU_PASS"])
             self.check(priv + "-mode")
         text = self.run("cpu-continue", self.command(",generated-dtb=off,checkpoint-exit=off,checkpoint-path=" +
-                        str(self.scratch / "continue.zst"), extra=["-bios", "none", "-kernel", self.fixtures / "cpu-s.elf"]))
+                        str(self.scratch / "continue.zst"), extra=["-bios", "none", "-kernel", self.fixtures / ("cpu-s" + self.suffix + ".elf")]))
         validate_log(text, ["portable checkpoint committed", "KMH_CPU_PASS"])
         self.check("continue")
         first = self.cpu_create("reslice-first", "reslice")
@@ -181,10 +194,16 @@ class KunminghuRun(CheckpointRun):
         validate_log(self.restore("qmp-restore", image), ["KMH_CPU_PASS"])
         self.check("qmp")
 
+    def cpu_smoke(self):
+        image = self.cpu_create("cpu-16", "cpu-16")
+        self.check("create")
+        validate_log(self.restore("cpu-16-restore", image), ["KMH_CPU_PASS", "all 16 harts"])
+        self.check("restore")
+
     def blk(self):
         baseline = self.scratch / "baseline.raw"
         baseline.write_bytes(SEED[:512] + bytes(1024**2 - 512))
-        ordered(self.run("blk-baseline", self.command(self.blk_props(baseline), extra=["-bios", self.fixtures / "blk-baseline.bin"])), BLK_MARKERS)
+        ordered(self.run("blk-baseline", self.command(self.blk_props(baseline), extra=["-bios", self.fixtures / ("blk-baseline" + self.suffix + ".bin")])), BLK_MARKERS)
         self.check("baseline")
         image, frozen = self.blk_create()
         digest = sha256(frozen)
@@ -195,6 +214,8 @@ class KunminghuRun(CheckpointRun):
         replay = self.scratch / "disk.replay.raw"
         shutil.copyfile(frozen, replay)
         ordered(self.restore("blk-zstd-restore", image, self.blk_props(replay)), BLK_MARKERS)
+        if self.harts == 2:
+            validate_log((self.directory / "blk-zstd-restore.log").read_text(), ["CPT_DUAL_PASS hart0-shared hart1-irq-io"])
         self.check("zstd-restore")
         with replay.open("rb") as stream:
             stream.seek(8192)
@@ -250,15 +271,55 @@ class KunminghuRun(CheckpointRun):
             text = self.run(name, self.command(self.blk_props(wrong), extra=["-bios", image]), False)
             validate_log(text, ["backing image mismatch"], ["KMH_NATIVE_PLATFORM_RESTORED"])
             self.check(name)
-        cmd = self.command(",checkpoint-load=" + str(image), extra=["-bios", "none"])
-        cmd[cmd.index("-smp") + 1] = "2"
-        validate_log(self.run("multi-hart", cmd, False), ["requires TCG and -smp 1"])
-        self.check("multi-hart")
+        cmd = self.command(self.blk_props(frozen), extra=["-bios", image])
+        cmd[cmd.index("-smp") + 1] = str(2 if self.harts == 1 else 1)
+        validate_log(self.run("topology-mismatch", cmd, False), ["topology/RAM mismatch"])
+        self.check("topology-mismatch")
+        # Mutations retain valid directory CRCs to reach topology/record validation.
+        def crc(data):
+            value = 0
+            for byte in data:
+                value ^= byte
+                for _ in range(8):
+                    value = (value >> 1) ^ (0x82f63b78 if value & 1 else 0)
+            return value ^ 0xffffffff
+
+        record = RAM - 64 * 1024**2 + (self.harts - 1) * 1024**2
+        mutations = [("bad-cpu-record", record + 0xECDB0, struct.pack("<Q", 0)),
+                     ("bad-vlen", record + 0xECDE4, struct.pack("<I", 32)),
+                     ("bad-mode", record + 0xECDC0, struct.pack("<Q", 3)),
+                     ("bad-virtual", record + 0xECDE8, struct.pack("<Q", 1 << 39)),
+                     ("bad-hartid", record + 0xECE08, struct.pack("<Q", 99)),
+                     ("bad-bitmap", DIRECTORY + 72, struct.pack("<Q", 0)),
+                     ("bad-leader", DIRECTORY + 68, struct.pack("<I", 1)),
+                     ("bad-layout", DIRECTORY + 104, struct.pack("<Q", 2 * 1024**2))]
+        for name, offset, data in mutations:
+            with raw.open("r+b") as stream:
+                stream.seek(offset); original = stream.read(len(data))
+                stream.seek(offset); stream.write(data)
+                stream.seek(DIRECTORY); header = bytearray(stream.read(192))
+                total = struct.unpack_from("<I", header, 28)[0]
+                stream.seek(DIRECTORY); directory = bytearray(stream.read(total))
+                saved_crc = directory[48:52]
+                directory[48:52] = bytes(4)
+                stream.seek(DIRECTORY + 48); stream.write(struct.pack("<I", crc(directory)))
+            text = self.run(name, self.command(self.blk_props(frozen) + ",checkpoint-load=" + str(raw),
+                            extra=["-bios", "none"]), False)
+            validate_log(text, ["invalid native checkpoint"], ["KMH_NATIVE_PLATFORM_RESTORED"])
+            with raw.open("r+b") as stream:
+                stream.seek(offset); stream.write(original)
+                stream.seek(DIRECTORY + 48); stream.write(saved_crc)
+            self.check(name)
         validate_log(self.run("external-stub", self.command(",checkpoint-stub=/not-needed.bin", extra=["-bios", "none"]), False),
                      ["self-contained; remove checkpoint-stub"])
         self.check("external-stub")
         self.qmp_save(paused=True)
         self.check("unsupported-m")
+        for fixture, error in (("bad-m", "nonvirtualized U/S mode"),
+                               ("bad-virt", "nonvirtualized U/S mode"),
+                               ("bad-vs-file", "active VS interrupt files")):
+            self.qmp_save(fixture=fixture, expected_error=error)
+            self.check("unsupported-" + fixture)
 
     def linux(self):
         # Wrap the locked Image at 0x80400000, outside native firmware work RAM.
@@ -271,7 +332,7 @@ class KunminghuRun(CheckpointRun):
                           'SECTIONS { . = 0x80400000; _kernel = .; .text : { *(.text) } :image }\n')
         self.tool("kernel-link", ["riscv64-linux-gnu-ld", "-T", linker, obj, "-o", kernel])
         initrd = self.scratch / "initramfs.cpio"
-        create_initrd(Path(self.paths["kmh_checkpoint_initrd"]), self.fixtures / "init", self.fixtures / "cpt-io", initrd)
+        create_initrd(Path(self.paths["kmh_checkpoint_initrd"]), self.fixtures / "init", self.fixtures / ("cpt-io" + self.suffix), initrd)
         root = self.scratch / "disk-root"
         root.mkdir()
         (root / "checkpoint-visible.txt").write_text("virtio-blk ext4 file retained across native checkpoint\n")
@@ -288,6 +349,8 @@ class KunminghuRun(CheckpointRun):
                                "console=ttyS0,115200 earlycon=sbi loglevel=5 rdinit=/init nokaslr random.trust_cpu=on"]))
         validate_log(text, ["OpenSBI", "Linux version", "LINUX_EXT4_CHECKPOINT_READY mounted=/dev/vda",
                            "portable checkpoint committed"], ["LINUX_EXT4_RESUMED", "LINUX_EXT4_PASS"])
+        if self.harts == 2:
+            validate_log(text, ["LINUX_SMP_CHECKPOINT_READY cpu0=running cpu1=running shared=ready"])
         self.check("create-mounted")
         self.inspect(self.unpack(image), frozen)
         self.check("native-directory")
@@ -296,6 +359,8 @@ class KunminghuRun(CheckpointRun):
         shutil.copyfile(frozen, replay)
         text = self.restore("linux-restore", image, self.blk_props(replay))
         ordered(text, LINUX_MARKERS)
+        if self.harts == 2:
+            validate_log(text, ["LINUX_SMP_PASS", "affinity=0,1 shared=continued"])
         for check in ("restore-shell", "direct-read", "direct-write-read", "umount"):
             self.check(check)
         self.tool("e2fsck", ["e2fsck", "-fn", replay])
@@ -319,7 +384,7 @@ class KunminghuRun(CheckpointRun):
 def execute(work, case, paths, directory):
     run = KunminghuRun(work, case, paths, directory)
     try:
-        {"cpu": run.cpu, "blk": run.blk, "invalid": run.invalid, "linux-ext4": run.linux}[case["scenario"]]()
+        {"cpu": run.cpu, "cpu-smoke": run.cpu_smoke, "blk": run.blk, "invalid": run.invalid, "linux-ext4": run.linux}[case["scenario"]]()
     finally:
         cleanup(work, case, directory)
     run.data.update(check_count=len(run.checks), commands=len(run.commands), scratch_cleaned=True, guest_exit=0,

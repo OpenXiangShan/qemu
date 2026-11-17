@@ -62,14 +62,31 @@ static void io(unsigned type, unsigned sector) {
     }
     fence(); CHECK(status==0); CHECK(R32(BLK+0x60)==0);
 }
-extern void checkpoint_boundary(void);
-void main(void) {
+static volatile unsigned stage;
+extern void checkpoint_boundary(unsigned hart);
+void main(unsigned hart) {
+#ifdef DUAL
+    if (!hart) {
+        while (__atomic_load_n(&stage, __ATOMIC_ACQUIRE) != 1) {}
+        checkpoint_boundary(hart);
+        while (__atomic_load_n(&stage, __ATOMIC_ACQUIRE) != 2) {}
+        CHECK(sentinel == 0x1122334455667788UL);
+        CHECK(index == 4 && interrupts == 4);
+        for (unsigned i = 0; i < 512; i++)
+            CHECK(data[i] == (unsigned char)(i * 13 + 47));
+        puts("CPT_DUAL_PASS hart0-shared hart1-irq-io\n");
+        finish(0);
+    }
+#else
+    (void)stage;
+#endif
     W32(UART+12,0x80); W32(UART,27); W32(UART+4,0);
     W32(UART+12,3); W32(UART+4,0);
     CSR_W(stvec,(uintptr_t)supervisor_trap);
+    W32(AM+0x1bc0,0x3a800); W32(AM+0x1bc4,4<<12);
     W32(AM+0x1bc8,0x3b000); W32(AM+0x1bcc,3<<20);
     W32(AM+15*4,0x400);
-    W32(AS,4); W32(AS+15*4,4); W32(AS+0x3000+15*4,20);
+    W32(AS,4); W32(AS+15*4,4); W32(AS+0x3000+15*4,(hart<<18)|20);
     W32(AS+0x1edc,15); W32(AS,0x104);
     indirect(0x70,0); indirect(0x72,0); indirect(0xc0,1UL<<20); indirect(0x70,1);
     CSR_W(sie,1UL<<9); CSR_W(sstatus,2 | (3<<13) | (3<<9));
@@ -83,7 +100,10 @@ void main(void) {
     for (unsigned i=0;i<512;i++) CHECK(data[i]==(unsigned char)(i*17+3));
     sentinel=0x1122334455667788UL;
     puts("CPT_READY\n");
-    checkpoint_boundary();
+#ifdef DUAL
+    __atomic_store_n(&stage, 1, __ATOMIC_RELEASE);
+#endif
+    checkpoint_boundary(hart);
     puts("CPT_CPU_PASS GPR/FPR/vector/vstart/vcsr/RAM\n");
     CHECK(sentinel==0x1122334455667788UL); CHECK(index==1); CHECK(interrupts==1);
     CHECK(R32(BLK+0x70)==7); CHECK(R32(BLK+0x40)==((uintptr_t)ring>>12));
@@ -98,5 +118,11 @@ void main(void) {
     puts("CPT_READBACK_PASS index=4 irq=4\n");
     W32(BLK+0x70,0); CHECK(R32(BLK+0x70)==0);
     puts("CPT_RESET_PASS\n");
-    puts("CPT_BLK_PASS\n"); finish(0);
+    puts("CPT_BLK_PASS\n");
+#ifdef DUAL
+    __atomic_store_n(&stage, 2, __ATOMIC_RELEASE);
+    for (;;) {}
+#else
+    finish(0);
+#endif
 }

@@ -221,7 +221,7 @@ class KunminghuCheckpointTests(unittest.TestCase):
     def test_manual_selection_and_group(self):
         import ci
         ids = {c["id"] for c in self.cases}
-        self.assertEqual(len(ids), 4)
+        self.assertEqual(len(ids), 9)
         for name in ("hw/riscv/xiangshan_kmh_checkpoint.c", "my-virtio-lib/virtio_checkpoint.c",
                      "third_party/kmh-portable-restore/native.c", "tests/ci/bosc/kmh_checkpoint_runner.py"):
             for extended in (False, True):

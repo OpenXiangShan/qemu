@@ -8,11 +8,14 @@ from common import HERE, read_json
 
 ASSETS = {"video_kernel", "video_socket_firmware", "kmh_checkpoint_initrd"}
 EXPECTED = {
+    "cpu-smoke": ["create", "restore"],
     "cpu": ["baseline", "s-mode", "u-mode", "continue", "reslice", "interval", "qmp"],
     "blk": ["baseline", "create", "native-directory", "zstd-restore", "disk-data",
             "raw-restore", "load-property", "frozen-unchanged"],
     "invalid": ["truncated", "corrupt", "trailing", "wrong-ram", "bad-entry", "bad-firmware",
-                "disk-size", "disk-sha256", "multi-hart", "external-stub", "unsupported-m"],
+                "disk-size", "disk-sha256", "topology-mismatch", "bad-cpu-record", "bad-vlen", "bad-mode", "bad-virtual",
+                "bad-hartid", "bad-bitmap", "bad-leader", "bad-layout", "external-stub", "unsupported-m",
+                "unsupported-bad-m", "unsupported-bad-virt", "unsupported-bad-vs-file"],
     "linux-ext4": ["create-mounted", "native-directory", "restore-shell", "direct-read",
                    "direct-write-read", "umount", "fsck", "persisted-data", "frozen-unchanged"],
 }

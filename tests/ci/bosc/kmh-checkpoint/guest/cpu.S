@@ -34,7 +34,9 @@ _start:
     csrw 0x151, t0
     li t0, 0xc0
     csrw 0x150, t0
-    li t0, 0x200000
+    li t0, 1
+    addi t1, a6, 21
+    sll t0, t0, t1
     csrw 0x151, t0
     /* EIP remains empty at the portable save boundary. */
     li t0, 0x80
@@ -44,7 +46,12 @@ _start:
     li t0, 0x38004000
     slli t1, a6, 3
     add t0, t0, t1
-    sd zero, 0(t0)
+    sd a6, 0(t0)
+    li t0, 0x38000000
+    slli t1, a6, 2
+    add t0, t0, t1
+    andi t1, a6, 1
+    sw t1, 0(t0)
     csrw mie, zero
     bnez a6, 1f
     li t0, 0x31100000
@@ -57,6 +64,11 @@ _start:
     add t2, t2, t0
     sw t1, 0(t2)
 1:  li s2, 0x123456789abcdef
+    add s2, s2, a6
+    la t0, sentinels
+    slli t1, a6, 3
+    add t0, t0, t1
+    sd s2, 0(t0)
     csrw sscratch, s2
     fmv.d.x fs4, s2
     li t0, 2
@@ -69,6 +81,29 @@ _start:
     csrc mstatus, t0
     li t0, (SNAP_PRIV << 11)
     csrs mstatus, t0
+#ifdef BAD_M
+    li t0, BAD_HART
+    beq a6, t0, snapshot
+#endif
+#ifdef BAD_VIRT
+    li t0, BAD_HART
+    bne a6, t0, 1f
+    li t0, (1 << 39)
+    csrs mstatus, t0
+1:
+#endif
+#ifdef BAD_VS_FILE
+    li t0, BAD_HART
+    bne a6, t0, 1f
+    li t0, (1 << 12)
+    csrw hstatus, t0
+    li t0, 0xc0
+    csrw 0x250, t0
+    li t0, (1 << 20)
+    csrw 0x251, t0
+    csrw hstatus, zero
+1:
+#endif
     mret
 snapshot:
     li t0, 1
@@ -102,6 +137,7 @@ wait_resume:
 1:  ld t1, 0(t0)
     beqz t1, 1b
     li t0, 0x123456789abcdef
+    add t0, t0, a6
     bne s2, t0, fail
     fmv.x.d t1, fs4
     bne t0, t1, fail
@@ -116,7 +152,9 @@ wait_resume:
     li t0, 0xc0
     csrw 0x150, t0
     csrr t1, 0x151
-    li t0, 0x200000
+    li t0, 1
+    addi t2, a6, 21
+    sll t0, t0, t2
     bne t0, t1, fail
     li t0, 0x80
     csrw 0x150, t0
@@ -137,6 +175,11 @@ wait_resume:
     slli t1, t1, 32
     srli t1, t1, 32
     bne t1, t2, fail
+    la t0, sentinels
+    slli t1, a6, 3
+    add t0, t0, t1
+    ld t1, 0(t0)
+    bne t1, s2, fail
     /* A real machine trap must work after firmware entry bytes are restored. */
     li a7, 0
     ecall
@@ -165,20 +208,35 @@ fail:
     j park
 trap:
     /* Preserve both scratch registers and advance past the test ecall. */
-    csrw mscratch, t0
+    addi sp, sp, -16
+    sd t0, 0(sp)
+    sd t1, 8(sp)
     bnez a7, exit_test
     csrr t0, mcause
     addi t0, t0, -8
     beqz t0, 1f
     addi t0, t0, -1
     bnez t0, trap_fail
-1:  csrr t0, mip
+1:  li t0, 0x38004000
+    slli t1, a6, 3
+    add t0, t0, t1
+    ld t1, 0(t0)
+    bne t1, a6, trap_fail
+    li t0, 0x38000000
+    slli t1, a6, 2
+    add t0, t0, t1
+    lw t0, 0(t0)
+    andi t1, a6, 1
+    bne t0, t1, trap_fail
+    csrr t0, mip
     andi t0, t0, 0x80
     beqz t0, trap_fail
     csrr t0, mepc
     addi t0, t0, 4
     csrw mepc, t0
-    csrr t0, mscratch
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    addi sp, sp, 16
     mret
 trap_fail:
     j fail
@@ -217,4 +275,6 @@ resumed: .quad 0
 finished: .quad 0
     .section .bss
     .balign 16
-stacks: .space 4096
+sentinels: .space 16 * 8
+    .balign 16
+stacks: .space 16 * 4096

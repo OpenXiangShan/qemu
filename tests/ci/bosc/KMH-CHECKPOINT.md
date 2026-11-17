@@ -1,21 +1,31 @@
 # XiangShan Kunminghu checkpoint CI
 
-`kmh-checkpoint` runs current-source QEMU with one Kunminghu hart, TCG,
+`kmh-checkpoint` runs current-source QEMU with 1, 2 or 16 Kunminghu harts, TCG,
 VLEN=128 and 512 MiB DDR. It exercises native-v3 CPU/platform firmware and
-one untranslated slot-0 my-virtio-blk. All four cases are manual: normal MR,
+one untranslated slot-0 my-virtio-blk. All nine cases are manual: normal MR,
 schedule, default-branch and `--full` selection exclude them.
 
 | Case | Required checks |
 | --- | --- |
 | `kmh-checkpoint-cpu` | Ordinary baseline, S and U round trips, selected GPR/FPR/vector/CSR and APLIC/IMSIC/timer checks, real ecall/trap/mret, save-and-continue, second slice after restore, short interval after restore, QMP save |
 | `kmh-checkpoint-blk` | Baseline, IRQ-driven read before save with queue index=1, native directory/backing identity, fresh-process Zstd and raw DDR restore, `checkpoint-load` entry, no device reinitialization, write/FLUSH/readback/reset, persisted 512 bytes and immutable frozen disk |
-| `kmh-checkpoint-invalid` | Reject truncated/corrupt/trailing Zstd, wrong RAM size, damaged entry/firmware, backing size/SHA256 mismatch, multiple harts, external stub and M-mode QMP save |
+| `kmh-checkpoint-invalid` | Reject truncated/corrupt/trailing Zstd, wrong RAM size, damaged entry/firmware, backing size/SHA256 mismatch, mismatched topology, corrupted last-hart record/VLEN/mode, wrong bitmap/leader/layout, external stub and unsupported M/virtualized/VS-file QMP saves |
 | `kmh-checkpoint-linux-ext4` | Boot and mount ext4, slice with the mount retained, resume ordinary BusyBox shell, real `ls -l`, aligned O_DIRECT read/write/fsync/readback, create a new file, real `umount` and `/proc/mounts` check, offline fsck and persisted file bytes |
+
+Each of the four base cases also runs as `-dual` with `-smp 2`. CPU fixtures
+keep different GPR/FPR/vector/CSR/RAM, IMSIC enables, msip and mtimecmp values
+on each hart and check a real trap return on both. The blk dual fixture has
+both harts at the save boundary, retains queue index 1, targets IRQs and all
+subsequent write/FLUSH/readback to hart1, and checks the shared result on hart0.
+The Linux dual fixture pins parent/child to CPU0/CPU1 and uses shared memory;
+a new epoch published only after the marker requires a fresh CPU1 acknowledgement.
+It then runs the same retained-mount shell/direct-I/O/unmount/fsck checks.
+`kmh-checkpoint-cpu-16` is a short create/restore check with all 16 harts.
 
 The CPU fixture checks selected architectural values, not every bit of every
 register. Device save points are idle: requests have completed and interrupts
 have been acknowledged. This suite does not cover in-flight requests, IOMMU,
-multiple devices, multiple harts or real XSV/VCS/PLDM execution.
+multiple devices or real XSV/VCS/PLDM execution.
 
 ## Run locally or in GitLab
 
