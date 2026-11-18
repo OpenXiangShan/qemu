@@ -546,6 +546,7 @@ struct ArchCPU {
     void *checkpoint_opaque;
     bool checkpoint_count;
     bool checkpoint_restoring;
+    void (*checkpoint_return)(RISCVCPU *cpu, target_ulong pc);
     bool (*checkpoint_marker)(RISCVCPU *cpu);
     bool (*checkpoint_interval)(RISCVCPU *cpu, target_ulong pc);
 

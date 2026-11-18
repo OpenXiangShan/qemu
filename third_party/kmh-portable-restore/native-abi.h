@@ -19,7 +19,14 @@
 #define KMH_NATIVE_MMIO8         2U
 #define KMH_NATIVE_MIREG         3U
 #define KMH_NATIVE_SIREG         4U
-#define KMH_NATIVE_CPU_ABI       2U
+#define KMH_NATIVE_CPU_ABI       2U /* BOSC and historical Kunminghu */
+#define KMH_XS_CPU_ABI           3U
+#define KMH_NATIVE_VSIREG        5U
+/* VSIREG address: guest file in bits 39:32, selector in bits 31:0. */
+#define KMH_NATIVE_VS_FILE_SHIFT 32U
+/* ABI3 appends metadata; all ABI2 offsets remain unchanged. */
+#define KMH_CPU_SAVED_VIRT       48U /* u32 relative to CPU_MISC_OFF */
+#define KMH_CPU_GUEST_FILES      52U /* u32 relative to CPU_MISC_OFF */
 
 /* Native section: magic/u32, count/u32, UART PA/u64, DDR segments/u32,
  * reserved bytes to 64, original entry bytes[64], operation records[].

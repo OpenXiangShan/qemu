@@ -2,7 +2,7 @@ Kunminghu native checkpoint 与 virtio-blk
 ========================================
 
 ``xiangshan-kunminghu`` 使用与 BOSC native-v3 相同的 192 字节目录和 CPU
-record ABI，平台 ID 为 ``0x33564d4b``。文件是完整 DDR 的单个 Zstd frame。
+record 布局，平台 ID 为 ``0x33564d4b``。文件是完整 DDR 的单个 Zstd frame。
 所有状态使用显式 little-endian 编码；不包含 QEMU VMState、C 对象、指针、BH、
 后端句柄或协程栈。旧 Xiangshan 64 字节头的实验切片需要重新制作。
 
@@ -16,10 +16,10 @@ record ABI，平台 ID 为 ``0x33564d4b``。文件是完整 DDR 的单个 Zstd f
 #. CPU 从 ``0x80000000`` 执行镜像内入口和固件，先还原被入口覆盖的原始
    64 字节（所有 hart 先通过 barrier，固定 leader 为 hart0），再通过真实
    MMIO/CSR 指令恢复 UART、APLIC、IMSIC、CLINT、CPU GPR/FPR/vector/CSR，
-   最后执行 ``mret`` 返回保存的 U/S 上下文。
+   最后执行设置 MPP/MPV 的真实 ``mret`` 返回保存的 U/S 或 VS/VU 上下文。
 
 QEMU 不回填 AIA/timer 或修补返回后的 CSR，也不重注入外部 stub。恢复完成的
-逐核观察回调只维护指令统计与原子完成 bitmap；全部 hart 返回保存上下文后
+逐核观察在 ``mret`` 返回目标 PC/特权级/V 时发生，先于随后可能到达的正常中断；回调只维护指令统计与原子完成 bitmap；全部 hart 返回保存上下文后
 才允许再次制片。XSV 可以直接执行同一镜像，只有 virtio 的协议状态
 由 ``lib/dpi_modules`` 的启动前入口导入；普通 DMA 仍经过珠江。
 
@@ -46,9 +46,10 @@ CRC32C 使用初始值 0、最终异或 ``0xffffffff``，与 BOSC native-v3 一�
 ----------
 
 当前支持 TCG、1～16 个连续 hart（从 hart0 开始）、每核 VLEN=128、至少
-512 MiB DDR；所有 hart 的保存点必须为非虚拟化 U/S 态。virtio 首轮支持单个、
-无 IOMMU 的 my-virtio-blk；请求必须完成且中断已应答。UART 必须静默，APLIC/IMSIC 不得有 pending 中断；活跃 VS interrupt
-file 不支持。不能把未覆盖的外设运行状态视为已保存。
+512 MiB DDR；每核保存点可以独立为 V=0 或 V=1 的 U/S 态。virtio 首轮支持单个、
+无 IOMMU 的 my-virtio-blk；请求必须完成且中断已应答。UART 必须静默，APLIC/IMSIC 的所有 interrupt files 不得有 pending 中断。全部五个 VS files 的
+delivery、threshold 和 enable 可以非零，并分别恢复；软件虚拟 IRQ 注入与 timer/IMSIC
+产生的硬件状态分开处理。不能把未覆盖的外设运行状态视为已保存。
 
 支持 marker ``0x0000006b``、指令 interval，以及 QMP
 ``x-xiangshan-checkpoint-save``。marker 保存的是下一条指令的位置；interval 在
@@ -60,7 +61,7 @@ hart0 指令计数达到阈值后的 TB 边界尝试保存，并非精确退休�
 制作切片
 --------
 
-选择 guest 能在静默的非虚拟化 U/S 保存点触发 marker 的场景。若保存 virtio-blk
+选择 guest 能在静默的 U/S 或 VS/VU 保存点触发 marker 的场景。若保存 virtio-blk
 状态，guest 必须已完成至少一次真实队列请求，并在 marker 前排空请求、应答中断；
 保存时 UART 静默且 APLIC/IMSIC 无 pending 中断。先准备 raw 磁盘和 guest ELF，
 然后在启动 guest 时配置输出路径、virtio-blk 后端和保留区：
@@ -159,3 +160,31 @@ ABI、VLEN、hart ID 和模式。已有单核 native-v3 切片继续使用 ``-sm
 也支持 ``checkpoint-load=FILE,-bios none``，该接口接受 Zstd 或完整 raw DDR。
 不要重新传入原固件、kernel、rootfs、DTB 或 workload。每次恢复使用 checkpoint
 时磁盘的独立副本，避免前一次恢复写盘后与记录的 SHA256 不匹配。
+
+CPU ABI3 与虚拟化
+----------------
+
+新的 Kunminghu 切片使用 CPU ABI3，BOSC 继续使用 ABI2。读取端兼容历史单核和
+多核 V=0 ABI2 切片。native-v3 的目录头、24 字节 operation、1 MiB CPU record 和
+所有既有字段偏移保持不变。ABI3 在每核 record 中新增：
+
+* ``0xece10``：u32 ``saved_virt``，只能为 0 或 1。
+* ``0xece14``：u32 已实现的 IMSIC guest-file 数量，必须与恢复平台的五个文件一致。
+* ``0xece20``：512 字节 CSR 可读位图，bit N 表示 CSR N 已实现；固件据此跳过
+  未实现的可选 CSR。只恢复固件明确列出的可写架构 CSR。
+
+全核停止后，保存端暂时规范化为 M/V=0 视图，先交换 QEMU live/shadow HS/VS
+bank，再读取独立的 HS/VS 地址转换、异常、counter/state-enable、虚拟中断和
+时间状态。保存结束后完整还原原 CPU 数据，因此 continue 不会改变原来的 bank。
+``htimedelta`` 先于 VS 比较器恢复，比较器和 HS/VS CSR 在共享时钟恢复之后重新
+生效，最终执行 ``sfence.vma``、``hfence.gvma`` 和 ``hfence.vvma``。
+``hgeip`` 等派生状态由恢复的 IMSIC 生成，不通过宿主修补。
+
+新增 operation kind 5（VSIREG）：address 的高 32 位为从 1 开始的 guest-file
+编号，低 32 位为 IMSIC selector。固件在每次访问前选择相应 VGEIN，保存和恢复
+当前选中及未选中的全部 guest files。pending 和在途设备请求的静默条件保持有效。
+M 态制片和 BOSC V=1 制片不在支持范围。
+
+CPU-only 切片只有 native section；带块盘的切片有 native、blk、配对盘身份三段。
+XSV importer 支持两种组合；CPU-only 不要求提供磁盘。使用外层双核 Linux/KVM、
+内层单 vCPU Linux/STREAM 的五段式验收见 ``tests/ci/bosc/KMH-CHECKPOINT.md``。

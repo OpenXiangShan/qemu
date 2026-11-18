@@ -1,3 +1,4 @@
+    .option arch, +h
     .option norvc
     .section .text
     .globl kmh_native_return
@@ -15,16 +16,58 @@
     .equ VREG_OFF,    0xFDFF8
 
     .macro LOAD_CSR csr
+        # ABI3 records which optional CSRs the producer actually implements.
+        li t1, 0xecde0
+        add t1, t0, t1
+        lw t1, 0(t1)
+        li t2, 3
+        bne t1, t2, .Lload\@
+        li t1, 0xece20 + (\csr / 8)
+        add t1, t0, t1
+        lbu t1, 0(t1)
+        andi t1, t1, (1 << (\csr % 8))
+        beqz t1, .Lskip\@
+.Lload\@:
         li t1, CSR_OFF + (\csr * 8)
         add t1, t0, t1
         ld t1, 0(t1)
         csrw \csr, t1
+.Lskip\@:
     .endm
 
 kmh_native_return:
     /* a0 is the physical CPU record selected by the firmware itself. */
     mv t0, a0
 
+    li t1, 0xecde0
+    add t1, t0, t1
+    lw t1, 0(t1)
+    li t2, 3
+    bne t1, t2, .Labi2
+    # Enable hierarchy before dependent writes; preserve masked stateen CSRs.
+    LOAD_CSR 0x30c
+    LOAD_CSR 0x30d
+    LOAD_CSR 0x30e
+    LOAD_CSR 0x30f
+    LOAD_CSR 0x60c
+    LOAD_CSR 0x60d
+    LOAD_CSR 0x60e
+    LOAD_CSR 0x60f
+    LOAD_CSR 0x10c
+    LOAD_CSR 0x10d
+    LOAD_CSR 0x10e
+    LOAD_CSR 0x10f
+    LOAD_CSR 0x30a
+    LOAD_CSR 0x60a
+    LOAD_CSR 0x605
+    LOAD_CSR 0x24d
+    LOAD_CSR 0x308
+    LOAD_CSR 0x309
+    LOAD_CSR 0x608
+    LOAD_CSR 0x609
+    LOAD_CSR 0x646
+    LOAD_CSR 0x647
+.Labi2:
     LOAD_CSR 0x302
     LOAD_CSR 0x303
     LOAD_CSR 0x305
@@ -34,7 +77,6 @@ kmh_native_return:
     LOAD_CSR 0x340
     LOAD_CSR 0x350
     LOAD_CSR 0x150
-    LOAD_CSR 0x250
     LOAD_CSR 0x341
     LOAD_CSR 0x342
     LOAD_CSR 0x343
@@ -48,8 +90,18 @@ kmh_native_return:
     LOAD_CSR 0x180
     LOAD_CSR 0x14d
     LOAD_CSR 0x600
+    csrr t1, hstatus
+    li t2, (0x3f << 12)
+    and t1, t1, t2
+    beqz t1, 1f
+    LOAD_CSR 0x250
+1:
     LOAD_CSR 0x602
     LOAD_CSR 0x603
+    LOAD_CSR 0x104
+    LOAD_CSR 0x604
+    LOAD_CSR 0x644
+    LOAD_CSR 0x204
     LOAD_CSR 0x606
     LOAD_CSR 0x607
     LOAD_CSR 0x643
@@ -207,6 +259,8 @@ kmh_native_return:
     ld t1, 0(t1)
     csrw mstatus, t1
     sfence.vma
+    hfence.gvma
+    hfence.vvma
     fence.i
 
     # Enter the saved privilege mode through mret.  The checkpoint is

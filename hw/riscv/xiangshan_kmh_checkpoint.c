@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/crc32c.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/atomic.h"
@@ -146,8 +147,8 @@ static bool kmh_cpu_save_one(XiangshanKmhState *s, RISCVCPU *cpu,
     unsigned hart = cpu->env.mhartid;
     uint8_t mtimecmp[8];
     env = &cpu->env;
-    if (env->priv > PRV_S || env->virt_enabled) {
-        error_setg(errp, "native v3 checkpoint requires nonvirtualized U/S "
+    if (env->priv > PRV_S) {
+        error_setg(errp, "native v3 checkpoint requires U/S "
                    "mode on hart %u", hart);
         return false;
     }
@@ -164,22 +165,39 @@ static bool kmh_cpu_save_one(XiangshanKmhState *s, RISCVCPU *cpu,
         put_le64(p + CPU_GPR_OFF + i * 8, env->gpr[i]);
         put_le64(p + CPU_FPR_OFF + i * 8, env->fpr[i]);
     }
+    /* QEMU keeps the active VS bank in the S fields. Normalize to the
+     * architectural M/V=0 view without changing the running CPU on continue.
+     * CSR debug reads also require M privilege for H and masked stateen CSRs.
+     */
+    g_autofree CPURISCVState *live = g_memdup2(env, sizeof(*env));
+    if (env->virt_enabled) {
+        riscv_cpu_swap_hypervisor_regs(env);
+    }
+    env->virt_enabled = false;
+    env->priv = PRV_M;
     for (unsigned int i = 0; i < CSR_TABLE_SIZE; i++) {
         val = 0;
         if (csr_ops[i].predicate &&
             riscv_csrrw_debug(env, i, &val, 0, 0) == RISCV_EXCP_NONE) {
             put_le64(p + CPU_CSR_OFF + i * 8, val);
+            p[CPU_MISC_OFF + 64 + i / 8] |= 1U << (i % 8);
         }
     }
     memcpy(p + CPU_VECTOR_OFF, env->vreg, 32 * cpu->cfg.vlenb);
     mstatus = env->mstatus;
-    mepc = env->pc;
-    if (env->priv != PRV_M) {
+    mepc = live->pc;
+    /* Save injection state only. Timers, IMSIC and external lines recreate
+     * their pending bits; never turn those derived bits into software IRQs.
+     */
+    put_le64(p + CPU_CSR_OFF + CSR_MIP * 8,
+             (env->mip & ~(MIP_MEIP | MIP_SEIP | MIP_MTIP | MIP_MSIP |
+                           MIP_SGEIP)) | (env->software_seip ? MIP_SEIP : 0));
+    if (live->priv != PRV_M) {
         mstatus = set_field(mstatus, MSTATUS_MPIE,
                             get_field(mstatus, MSTATUS_MIE));
         mstatus = set_field(mstatus, MSTATUS_MIE, 0);
-        mstatus = set_field(mstatus, MSTATUS_MPP, env->priv);
-        mstatus = set_field(mstatus, MSTATUS_MPV, env->virt_enabled);
+        mstatus = set_field(mstatus, MSTATUS_MPP, live->priv);
+        mstatus = set_field(mstatus, MSTATUS_MPV, live->virt_enabled);
     }
     put_le64(p + CPU_CSR_OFF + CSR_MSTATUS * 8, mstatus);
     put_le64(p + CPU_CSR_OFF + CSR_MEPC * 8, mepc);
@@ -187,17 +205,20 @@ static bool kmh_cpu_save_one(XiangshanKmhState *s, RISCVCPU *cpu,
                              mtimecmp, sizeof(mtimecmp));
     put_le64(p + CPU_MAGIC_OFF, CPU_MAGIC);
     put_le64(p + CPU_PC_OFF, env->pc);
-    put_le64(p + CPU_MODE_OFF, env->priv);
+    put_le64(p + CPU_MODE_OFF, live->priv);
     put_le64(p + CPU_MTIME_OFF, mtime);
     memcpy(p + CPU_MTIMECMP_OFF, mtimecmp, sizeof(mtimecmp));
-    put_le32(p + CPU_MISC_OFF, KMH_NATIVE_CPU_ABI);
+    put_le32(p + CPU_MISC_OFF, KMH_XS_CPU_ABI);
     put_le32(p + CPU_MISC_OFF + 4, cpu->cfg.vlenb);
     put_le64(p + CPU_MISC_OFF + 8, env->mstatus);
     put_le64(p + CPU_MISC_OFF + 16, env->mepc);
     cpu_physical_memory_read(0x38000000 + hart * 4, p + CPU_MISC_OFF + 24, 4);
     put_le64(p + CPU_MISC_OFF + 32, env->profiling_insns);
     put_le64(p + CPU_MISC_OFF + 40, hart);
+    put_le32(p + CPU_MISC_OFF + KMH_CPU_SAVED_VIRT, live->virt_enabled);
+    put_le32(p + CPU_MISC_OFF + KMH_CPU_GUEST_FILES, env->geilen);
     put_le64(p + CPU_CSR_RESERVED_OFF, ms->smp.cpus);
+    memcpy(env, live, sizeof(*env));
     return true;
 }
 
@@ -402,15 +423,27 @@ static bool native_operation_valid(XiangshanKmhState *s, const uint8_t *p)
     }
     if (hart != KMH_NATIVE_GLOBAL) {
         if (hart >= 64 || !(kmh_cpt.active_hart_mask & (UINT64_C(1) << hart)) ||
-            (kind != KMH_NATIVE_MIREG && kind != KMH_NATIVE_SIREG)) {
+            (kind != KMH_NATIVE_MIREG && kind != KMH_NATIVE_SIREG &&
+             kind != KMH_NATIVE_VSIREG)) {
             return false;
+        }
+        if (kind == KMH_NATIVE_VSIREG) {
+            unsigned file = addr >> KMH_NATIVE_VS_FILE_SHIFT;
+            RISCVCPU *cpu = RISCV_CPU(cpu_by_arch_id(hart));
+            if (!file || file > cpu->env.geilen ||
+                ldl_le_p(kmh_ram_ptr(s, KMH_DEVICE_STATE_BASE, 192,
+                                    &error_abort) + 172) != KMH_XS_CPU_ABI) {
+                return false;
+            }
+            addr &= UINT32_MAX;
         }
         return addr == 0x70 || addr == 0x72 ||
                ((addr >= 0x80 && addr <= 0x86 && !(addr & 1)) ||
                 (addr >= 0xc0 && addr <= 0xc6 && !(addr & 1)));
     }
     uint64_t uart = 0x310b0000;
-    if (kind == KMH_NATIVE_MMIO32 && addr >= uart &&
+    if ((kind == KMH_NATIVE_MMIO32 || kind == KMH_NATIVE_MMIO8) &&
+        addr >= uart &&
         addr <= uart + 7 * 4 && !((addr - uart) & 3) && value <= 255) {
         return true;
     }
@@ -448,7 +481,8 @@ static bool kmh_validate_native(XiangshanKmhState *s, uint8_t *dir, Error **errp
         ldq_le_p(dir + 152) != KMH_NATIVE_WORK ||
         !stage_size || stage_size > KMH_NATIVE_WORK_SIZE ||
         ldl_le_p(dir + 168) != kmh_crc32c(work, stage_size) ||
-        ldl_le_p(dir + 172) != KMH_NATIVE_CPU_ABI ||
+        (ldl_le_p(dir + 172) != KMH_NATIVE_CPU_ABI &&
+         ldl_le_p(dir + 172) != KMH_XS_CPU_ABI) ||
         ldq_le_p(dir + 176) != KMH_DEVICE_STATE_BASE + (p - dir) ||
         ldq_le_p(dir + 184) != size ||
         ldq_le_p(dir + 144) != ldq_le_p(dir + 176) + KMH_NATIVE_BACKUP_OFFSET ||
@@ -491,10 +525,21 @@ static bool kmh_validate_native(XiangshanKmhState *s, uint8_t *dir, Error **errp
         }
         if (!cpu || cpu->cfg.vlenb != 16 ||
             ldq_le_p(record + CPU_MAGIC_OFF) != CPU_MAGIC ||
-            ldl_le_p(record + CPU_MISC_OFF) != KMH_NATIVE_CPU_ABI ||
+            ldl_le_p(record + CPU_MISC_OFF) != ldl_le_p(dir + 172) ||
             ldl_le_p(record + CPU_MISC_OFF + 4) != cpu->cfg.vlenb ||
             ldq_le_p(record + CPU_MODE_OFF) > PRV_S ||
-            (ldq_le_p(record + CPU_MISC_OFF + 8) & MSTATUS_MPV) ||
+            (ldl_le_p(dir + 172) == KMH_NATIVE_CPU_ABI &&
+             ((ldq_le_p(record + CPU_MISC_OFF + 8) |
+               ldq_le_p(record + CPU_CSR_OFF + CSR_MSTATUS * 8)) & MSTATUS_MPV)) ||
+            (ldl_le_p(dir + 172) == KMH_XS_CPU_ABI &&
+             (ldl_le_p(record + CPU_MISC_OFF + KMH_CPU_SAVED_VIRT) > 1 ||
+              ldl_le_p(record + CPU_MISC_OFF + KMH_CPU_GUEST_FILES) != cpu->env.geilen ||
+              get_field(ldq_le_p(record + CPU_CSR_OFF + CSR_HSTATUS * 8),
+                        HSTATUS_VGEIN) > cpu->env.geilen ||
+              get_field(ldq_le_p(record + CPU_CSR_OFF + CSR_MSTATUS * 8),
+                        MSTATUS_MPV) != ldl_le_p(record + CPU_MISC_OFF + KMH_CPU_SAVED_VIRT))) ||
+            get_field(ldq_le_p(record + CPU_CSR_OFF + CSR_MSTATUS * 8),
+                      MSTATUS_MPP) != ldq_le_p(record + CPU_MODE_OFF) ||
             ldq_le_p(record + CPU_MISC_OFF + 40) != hart ||
             ldq_le_p(record + CPU_CSR_OFF + CSR_MHARTID * 8) != hart ||
             ldq_le_p(record + CPU_CSR_RESERVED_OFF) != kmh_cpt.active_hart_count) {
@@ -709,7 +754,14 @@ static bool kmh_zstd_load(XiangshanKmhState *s, const char *path, Error **errp)
                 error_setg(errp, "invalid portable checkpoint stream");
                 goto out;
             }
-            memcpy(ram + pos, ob, output.pos);
+            /* Keep identical zero DDR pages sparse. This also checks the
+             * destination, so reset-time FDT/loader bytes are cleared when
+             * the saved page is zero. Every frame byte is still decoded.
+             */
+            if (!buffer_is_zero(ob, output.pos) ||
+                !buffer_is_zero(ram + pos, output.pos)) {
+                memcpy(ram + pos, ob, output.pos);
+            }
             pos += output.pos;
             if (!ret) {
                 done = true;
@@ -876,6 +928,30 @@ bool xiangshan_kmh_checkpoint_marker(CPURISCVState *env)
     return true;
 }
 
+/* Called by the real mret before the next interrupt can redirect the PC. */
+static void kmh_checkpoint_return(RISCVCPU *cpu, target_ulong pc)
+{
+    CPURISCVState *env = &cpu->env;
+    uint32_t bit = 1U << env->mhartid;
+    if (!(qatomic_read(&kmh_cpt.native_pending_mask) & bit)) {
+        return;
+    }
+    uint8_t *record = kmh_ram_ptr(kmh_cpt.machine, kmh_cpt.cpu_state_base +
+                                  env->mhartid * KMH_CPU_STATE_SIZE,
+                                  KMH_CPU_STATE_SIZE, &error_abort);
+    unsigned virt = ldl_le_p(record + CPU_MISC_OFF) == KMH_XS_CPU_ABI ?
+                    ldl_le_p(record + CPU_MISC_OFF + KMH_CPU_SAVED_VIRT) : 0;
+    if (pc != get_le64(record + CPU_PC_OFF) ||
+        env->priv != get_le64(record + CPU_MODE_OFF) || env->virt_enabled != virt) {
+        return;
+    }
+    env->profiling_insns = get_le64(record + CPU_MISC_OFF + 32);
+    if (qatomic_fetch_and(&kmh_cpt.native_pending_mask, ~bit) == bit) {
+        info_report("checkpoint: native firmware returned to all %u harts; "
+                    "no host CSR/device fixups", kmh_cpt.active_hart_count);
+    }
+}
+
 static bool xiangshan_kmh_checkpoint_marker_cpu(RISCVCPU *cpu) { return xiangshan_kmh_checkpoint_marker(&cpu->env); }
 static bool xiangshan_kmh_checkpoint_interval_cpu(RISCVCPU *cpu, target_ulong pc) { return xiangshan_kmh_checkpoint_interval(&cpu->env, pc); }
 
@@ -884,25 +960,6 @@ bool xiangshan_kmh_checkpoint_interval(CPURISCVState *env, target_ulong pc)
     XiangshanKmhState *s = kmh_cpt.machine;
     CPUState *cpu = env_cpu(env);
     g_autofree char *path = NULL;
-    uint32_t bit = 1U << env->mhartid;
-
-    if (qatomic_read(&kmh_cpt.native_pending_mask) & bit) {
-        if (env->priv > PRV_S ||
-            (pc >= KMH_NATIVE_WORK && pc < KMH_NATIVE_WORK + KMH_NATIVE_WORK_SIZE) ||
-            (pc >= KMH_NATIVE_ENTRY && pc < KMH_NATIVE_ENTRY + KMH_NATIVE_ENTRY_SIZE)) {
-            return false;
-        }
-        /* Statistics and progress only. No CPU, IRQ or timer fixups. */
-        uint8_t *record = kmh_ram_ptr(s, kmh_cpt.cpu_state_base +
-                                     env->mhartid * KMH_CPU_STATE_SIZE,
-                                     KMH_CPU_STATE_SIZE, &error_abort);
-        env->profiling_insns = get_le64(record + CPU_MISC_OFF + 32);
-        if (qatomic_fetch_and(&kmh_cpt.native_pending_mask, ~bit) == bit) {
-            info_report("checkpoint: native firmware returned to all %u harts; "
-                        "no host CSR/device fixups", kmh_cpt.active_hart_count);
-        }
-        return false;
-    }
     if (!s || !s->checkpoint_interval || !s->checkpoint_path ||
         cpu->cpu_index != 0 || env->profiling_insns < s->checkpoint_next ||
         qatomic_read(&kmh_cpt.native_pending_mask)) {
@@ -948,6 +1005,7 @@ void xiangshan_kmh_checkpoint_init(XiangshanKmhState *s)
     for (unsigned hart = 0; hart < kmh_cpt.active_hart_count; hart++) {
         RISCVCPU *cpu = RISCV_CPU(cpu_by_arch_id(hart));
         cpu->checkpoint_opaque = s;
+        cpu->checkpoint_return = kmh_checkpoint_return;
         cpu->checkpoint_marker = xiangshan_kmh_checkpoint_marker_cpu;
         cpu->checkpoint_count = hart == 0 && s->checkpoint_interval != 0;
         cpu->checkpoint_interval = xiangshan_kmh_checkpoint_interval_cpu;

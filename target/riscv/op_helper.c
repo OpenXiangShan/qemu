@@ -447,6 +447,9 @@ target_ulong helper_mret(CPURISCVState *env)
                             PRV_M, false);
     }
 
+    if (env_archcpu(env)->checkpoint_return) {
+        env_archcpu(env)->checkpoint_return(env_archcpu(env), retpc);
+    }
     return retpc;
 }
 

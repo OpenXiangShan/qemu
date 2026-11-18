@@ -71,6 +71,16 @@ static void operations(const unsigned char *native, unsigned hart,
             __asm__ volatile("csrw 0x350,%0; csrw 0x351,%1"
                              :: "r"(address), "r"(value) : "memory");
             break;
+        case KMH_NATIVE_VSIREG: {
+            uint64_t hstatus;
+            __asm__ volatile("csrr %0,0x600" : "=r"(hstatus));
+            uint64_t selected = (hstatus & ~(UINT64_C(0x3f) << 12)) |
+                                ((address >> KMH_NATIVE_VS_FILE_SHIFT) << 12);
+            address &= UINT32_MAX;
+            __asm__ volatile("csrw 0x600,%0; csrw 0x250,%1; csrw 0x251,%2; csrw 0x600,%3"
+                             :: "r"(selected), "r"(address), "r"(value), "r"(hstatus) : "memory");
+            break;
+        }
         case KMH_NATIVE_SIREG:
             __asm__ volatile("csrw 0x150,%0; csrw 0x151,%1"
                              :: "r"(address), "r"(value) : "memory");

@@ -87,42 +87,31 @@ static bool kmh_native_program(XiangshanKmhState *s, GByteArray *ops,
         if (!(kmh_cpt.active_hart_mask & (UINT64_C(1) << hart))) {
             continue;
         }
-        /* VS interrupt files are outside the native nonvirtualized ABI. */
-        for (unsigned page = 1; page < i->num_pages; page++) {
-            if (i->eidelivery[page] || i->eithreshold[page]) {
-                goto active_vs;
-            }
-            for (unsigned id = 1; id < i->num_irqs; id++) {
-                if (i->eistate[page * i->num_irqs + id] & 3) {
-                    goto active_vs;
+        for (unsigned page = 0; page < i->num_pages; page++) {
+            unsigned file_kind = page ? KMH_NATIVE_VSIREG : kind;
+            uint64_t file = (uint64_t)page << KMH_NATIVE_VS_FILE_SHIFT;
+            native_op(ops, file | 0x70, 0, hart, file_kind, 0);
+            for (unsigned first = 0; first < i->num_irqs; first += 64) {
+                uint64_t enabled = 0;
+                for (unsigned bit = 0; bit < 64 && first + bit < i->num_irqs; bit++) {
+                    if (!first && !bit) {
+                        continue;
+                    }
+                    uint32_t state = i->eistate[page * i->num_irqs + first + bit];
+                    enabled |= (uint64_t)((state >> 1) & 1) << bit;
+                }
+                /* Pending bits were checked for every file by kmh_aia_quiet. */
+                if (enabled) {
+                    native_op(ops, file | (0xc0 + first / 32), enabled,
+                              hart, file_kind, 0);
                 }
             }
+            native_op(ops, file | 0x72, i->eithreshold[page], hart, file_kind, 0);
+            native_op(ops, file | 0x70, i->eidelivery[page], hart, file_kind, 1);
         }
-        native_op(ops, 0x70, 0, hart, kind, 0);
-        for (unsigned first = 0; first < i->num_irqs; first += 64) {
-            uint64_t pending = 0, enabled = 0;
-            for (unsigned bit = 0; bit < 64 && first + bit < i->num_irqs; bit++) {
-                if (!first && !bit) {
-                    continue;
-                }
-                uint32_t state = i->eistate[first + bit];
-                pending |= (uint64_t)(state & 1) << bit;
-                enabled |= (uint64_t)((state >> 1) & 1) << bit;
-            }
-            if (pending) {
-                native_op(ops, 0x80 + first / 32, pending, hart, kind, 0);
-            }
-            if (enabled) {
-                native_op(ops, 0xc0 + first / 32, enabled, hart, kind, 0);
-            }
-        }
-        native_op(ops, 0x72, i->eithreshold[0], hart, kind, 0);
-        native_op(ops, 0x70, i->eidelivery[0], hart, kind, 1);
     }
     return true;
-active_vs:
-    error_setg(errp, "native checkpoint does not support active VS interrupt files");
-    return false;
+
 }
 
 static void kmh_native_encode(XiangshanKmhState *s, uint8_t *dir,
@@ -157,7 +146,7 @@ static void kmh_native_encode(XiangshanKmhState *s, uint8_t *dir,
     put_le64(dir + 160, sizeof(xiangshan_kmh_native_firmware));
     put_le32(dir + 168, kmh_crc32c(xiangshan_kmh_native_firmware,
                                 sizeof(xiangshan_kmh_native_firmware)));
-    put_le32(dir + 172, KMH_NATIVE_CPU_ABI);
+    put_le32(dir + 172, KMH_XS_CPU_ABI);
     put_le64(dir + 176, KMH_DEVICE_STATE_BASE + (p - dir));
     put_le64(dir + 184, seg + KMH_NATIVE_SEGMENT_SIZE - p);
 }
