@@ -1156,6 +1156,33 @@
       "scenario": "cpu-smoke",
       "harts": 16,
       "assets": []
+    },
+    {
+      "id": "kmh-checkpoint-cpu-v1",
+      "kind": "kmh-checkpoint",
+      "group": "kmh-checkpoint",
+      "owner": "kmh",
+      "tier": "manual",
+      "timeout": 900,
+      "scenario": "cpu-v1",
+      "harts": 2,
+      "assets": []
+    },
+    {
+      "id": "kmh-checkpoint-h-stream",
+      "kind": "kmh-checkpoint",
+      "group": "kmh-checkpoint",
+      "owner": "kmh",
+      "tier": "manual",
+      "timeout": 1200,
+      "scenario": "h-stream",
+      "harts": 2,
+      "assets": [
+        "fw_jump",
+        "rootfs",
+        "kmh_h_stream_kernel",
+        "kmh_h_stream_workload"
+      ]
     }
   ]
 }

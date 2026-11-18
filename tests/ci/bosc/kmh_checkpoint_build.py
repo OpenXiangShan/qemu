@@ -31,13 +31,21 @@ def build_fixtures(work, bundle, cases):
                     ("cpu-baseline", ["BASELINE"]), ("reslice", ["SECOND_SLICE"]),
                     ("interval", ["INTERVAL_TRIGGER"]), ("qmp", ["QMP_TRIGGER"]))
     cpu_variants += tuple((name, [define, "QMP_TRIGGER", "BAD_HART=0"])
-                          for name, define in (("bad-m", "BAD_M"), ("bad-virt", "BAD_VIRT"),
+                          for name, define in (("bad-m", "BAD_M"), ("bad-virt", "SNAP_VMASK=1"),
                                                ("bad-vs-file", "BAD_VS_FILE")))
     dual_variants = tuple((name + "-dual",
-                           [*[d for d in defines if not d.startswith("BAD_HART=")],
-                            "BAD_HART=1", "HART_MASK=3"])
+                           [*[d for d in defines if not d.startswith("BAD_HART=") and not (name == "bad-virt" and d.startswith("SNAP_VMASK="))],
+                            "BAD_HART=1", "HART_MASK=3", *(["SNAP_VMASK=2"] if name == "bad-virt" else [])])
                           for name, defines in cpu_variants)
-    for name, defines in cpu_variants + dual_variants + (("cpu-16", ["HART_MASK=65535"]),):
+    v1_variants = (("v1-vs", ["SNAP_VMASK=1"]),
+                   ("v1-vu", ["SNAP_VMASK=1", "SNAP_PRIV=0"]),
+                   ("v1-mixed-dual", ["SNAP_VMASK=2", "HART_MASK=3"]),
+                   ("v1-vs-dual", ["SNAP_VMASK=3", "HART_MASK=3"]),
+                   ("v1-16", ["SNAP_VMASK=65535", "HART_MASK=65535"]))
+    v1_variants += tuple(("v1-" + name + "-dual", ["SNAP_VMASK=3", "HART_MASK=3", define])
+                         for name, define in (("baseline", "BASELINE"), ("reslice", "SECOND_SLICE"),
+                                              ("interval", "INTERVAL_TRIGGER"), ("qmp", "QMP_TRIGGER")))
+    for name, defines in cpu_variants + dual_variants + (("cpu-16", ["HART_MASK=65535"]),) + v1_variants:
         run(name, common + ["-nostdlib", "-ffreestanding", "-no-pie", "-T", GUEST / "cpu.ld",
                            *["-D" + d for d in defines], GUEST / "cpu.S", "-o", dest / (name + ".elf")])
     for name, defines in (("blk", []), ("blk-baseline", ["-DBASELINE"]),
@@ -50,6 +58,7 @@ def build_fixtures(work, bundle, cases):
                                dest / (name + ".elf"), dest / (name + ".bin")])
     run("linux-io", common + ["-fno-tree-vectorize", GUEST / "linux-io.c", "-o", dest / "cpt-io"])
     run("linux-io-dual", common + ["-fno-tree-vectorize", "-DCPT_HARTS=2", GUEST / "linux-io.c", "-o", dest / "cpt-io-dual"])
+    (dest / "h-stream-trigger.info").write_bytes((GUEST / "h-stream-trigger.info").read_bytes())
     (dest / "init").write_bytes((GUEST / "init.sh").read_bytes())
     run("unpack", ["cc", "-O2", "-Wall", "-Wextra", "-Werror",
                    SOURCE / "contrib/kmh-checkpoint/kmh-zstd-unpack.c", "-lzstd", "-o", dest / "kmh-zstd-unpack"])

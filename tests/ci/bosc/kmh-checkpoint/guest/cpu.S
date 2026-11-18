@@ -8,6 +8,7 @@
 #ifndef UART_PA
 #define UART_PA 0x310b0000
 #endif
+    .option arch, +h
     .option norvc
     .section .text
     .globl _start
@@ -75,6 +76,86 @@ _start:
     vsetvli zero, t0, e64, m1, ta, ma
     vmv.v.x v24, s2
     csrwi vcsr, 3
+#ifdef SNAP_VMASK
+    # Set distinct HS and VS banks, and actually enable both translation stages.
+    la t0, hs_trap
+    csrw stvec, t0
+    li t0, 0x12345
+    add t0, t0, a6
+    csrw htimedelta, t0
+    li t0, 7
+    csrw mcounteren, t0
+    csrw hcounteren, t0
+    li t0, (1 << 63)
+    csrw 0x30a, t0
+    csrw 0x60a, t0
+    li t0, -1
+    csrw 0x14d, t0
+    csrw 0x24d, t0
+    csrw 0x60c, t0
+    csrw 0x10c, t0
+    li t0, 0x444
+    csrw hideleg, t0
+    csrw mideleg, t0
+    la t0, g_root
+    srli t0, t0, 12
+    li t1, (8 << 60)
+    or t0, t0, t1
+    csrw hgatp, t0
+    la t0, vs_root
+    srli t0, t0, 12
+    or t0, t0, t1
+    csrw vsatp, t0
+    la t0, vs_trap
+#if SNAP_PRIV == 0
+    li t1, 0x40000000
+    sub t0, t0, t1
+#endif
+    csrw vstvec, t0
+    csrw vsscratch, s2
+    li t0, 0x6000 | 0x600 | (2 << 32) | 2
+#if SNAP_PRIV == 0
+    li t1, (1 << 18)
+    or t0, t0, t1
+#endif
+    csrw vsstatus, t0
+    # All guest files contain nonzero delivery/threshold/enable state. File 1
+    # is selected; the M trap later checks the other four independently.
+    li t3, 1
+1:  slli t0, t3, 12
+    csrw hstatus, t0
+    li t0, 0x70
+    csrw 0x250, t0
+    li t0, 1
+    csrw 0x251, t0
+    li t0, 0x72
+    csrw 0x250, t0
+    addi t0, t3, 50
+    csrw 0x251, t0
+    li t0, 0xc0
+    csrw 0x250, t0
+    li t0, 1
+    addi t1, t3, 20
+    add t1, t1, a6
+    sll t0, t0, t1
+    csrw 0x251, t0
+    addi t3, t3, 1
+    li t0, 6
+    bne t3, t0, 1b
+    li t0, (1 << 12)
+    csrw hstatus, t0
+    hfence.gvma
+    hfence.vvma
+    li t0, SNAP_VMASK
+    srl t0, t0, a6
+    andi t0, t0, 1
+    beqz t0, 1f
+    li t0, (1 << 39)
+    csrs mstatus, t0
+    xori t0, s2, 0x100
+    csrw sscratch, t0
+1:
+#endif
     la t0, snapshot
     csrw mepc, t0
     li t0, (3 << 11)
@@ -180,6 +261,27 @@ wait_resume:
     add t0, t0, t1
     ld t1, 0(t0)
     bne t1, s2, fail
+#ifdef SNAP_VMASK
+    # The comparator is changed after the saved boundary. The returned guest
+    # must take a real virtual timer interrupt and return through sret.
+    li t0, SNAP_VMASK
+    srl t0, t0, a6
+    andi t0, t0, 1
+    beqz t0, 2f
+    li a7, 3
+    ecall
+1:  la t0, timer_seen
+    slli t1, a6, 3
+    add t0, t0, t1
+    ld t1, 0(t0)
+    beqz t1, 1b
+2:
+#endif
+    # Check a zero DDR page as well as nonzero sentinels. The restore test
+    # seeds this page through a loader before importing the saved RAM.
+    li t0, 0x80800000
+    ld t1, 0(t0)
+    bnez t1, fail
     /* A real machine trap must work after firmware entry bytes are restored. */
     li a7, 0
     ecall
@@ -211,11 +313,19 @@ trap:
     addi sp, sp, -16
     sd t0, 0(sp)
     sd t1, 8(sp)
+#ifdef SNAP_VMASK
+    li t0, 3
+    beq a7, t0, arm_timer
+#endif
     bnez a7, exit_test
     csrr t0, mcause
     addi t0, t0, -8
     beqz t0, 1f
     addi t0, t0, -1
+#ifdef SNAP_VMASK
+    beqz t0, 1f
+    addi t0, t0, -1
+#endif
     bnez t0, trap_fail
 1:  li t0, 0x38004000
     slli t1, a6, 3
@@ -231,6 +341,72 @@ trap:
     csrr t0, mip
     andi t0, t0, 0x80
     beqz t0, trap_fail
+#ifdef SNAP_VMASK
+    li t0, SNAP_VMASK
+    srl t0, t0, a6
+    andi t0, t0, 1
+    beqz t0, 2f
+    csrr t0, sscratch
+    xori t1, s2, 0x100
+    bne t0, t1, trap_fail
+    csrr t0, vsscratch
+    bne t0, s2, trap_fail
+    csrr t0, satp
+    bnez t0, trap_fail
+    csrr t0, vsatp
+    srli t0, t0, 60
+    li t1, 8
+    bne t0, t1, trap_fail
+    csrr t0, hgatp
+    srli t0, t0, 60
+    bne t0, t1, trap_fail
+    csrr t0, htimedelta
+    li t1, 0x12345
+    add t1, t1, a6
+    bne t0, t1, trap_fail
+    csrr t0, stvec
+    la t1, hs_trap
+    bne t0, t1, trap_fail
+    csrr t0, vstvec
+    la t1, vs_trap
+#if SNAP_PRIV == 0
+    li t0, 0x40000000
+    sub t1, t1, t0
+    csrr t0, vstvec
+#endif
+    bne t0, t1, trap_fail
+    # Save the remaining temporaries used to check every guest file.
+    addi sp, sp, -24
+    sd t2, 0(sp)
+    sd t3, 8(sp)
+    sd t4, 16(sp)
+    csrr t4, hstatus
+    li t3, 1
+3:  slli t0, t3, 12
+    csrw hstatus, t0
+    li t0, 0x72
+    csrw 0x250, t0
+    csrr t0, 0x251
+    addi t1, t3, 50
+    bne t0, t1, trap_fail
+    li t0, 0xc0
+    csrw 0x250, t0
+    csrr t0, 0x251
+    li t1, 1
+    addi t2, t3, 20
+    add t2, t2, a6
+    sll t1, t1, t2
+    bne t0, t1, trap_fail
+    addi t3, t3, 1
+    li t0, 6
+    bne t3, t0, 3b
+    csrw hstatus, t4
+    ld t2, 0(sp)
+    ld t3, 8(sp)
+    ld t4, 16(sp)
+    addi sp, sp, 24
+2:
+#endif
     csrr t0, mepc
     addi t0, t0, 4
     csrw mepc, t0
@@ -238,6 +414,51 @@ trap:
     ld t1, 8(sp)
     addi sp, sp, 16
     mret
+#ifdef SNAP_VMASK
+arm_timer:
+    csrr t0, 0x24d
+    li t1, -1
+    bne t0, t1, trap_fail
+    csrr t0, 0x14d
+    bne t0, t1, trap_fail
+    # M-mode sets a comparator for VU as well as VS; interrupt state survives
+    # the ensuing mret, and VS sret returns to the saved execution mode.
+    csrr t0, time
+    csrr t1, htimedelta
+    add t0, t0, t1
+    li t1, 100000
+    add t0, t0, t1
+    csrw 0x24d, t0
+    li t0, 0x20
+    csrw vsie, t0
+    csrr t0, mepc
+    addi t0, t0, 4
+    csrw mepc, t0
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    addi sp, sp, 16
+    mret
+hs_trap:
+    j fail
+vs_trap:
+    addi sp, sp, -16
+    sd t0, 0(sp)
+    sd t1, 8(sp)
+    csrr t0, scause
+    li t1, (1 << 63) | 5
+    bne t0, t1, fail
+    li t0, -1
+    csrw 0x14d, t0
+    la t0, timer_seen
+    slli t1, a6, 3
+    add t0, t0, t1
+    li t1, 1
+    sd t1, 0(t0)
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    addi sp, sp, 16
+    sret
+#endif
 trap_fail:
     j fail
 exit_test:
@@ -273,7 +494,25 @@ exit_bad: .quad 0x20026, 1
 arrived: .quad 0
 resumed: .quad 0
 finished: .quad 0
+#ifdef SNAP_VMASK
+    .section .data
+    .balign 16384
+g_root:
+    .quad 0xdf, 0, 0x200000df
+    .zero 16384 - 24
+    .balign 4096
+vs_root:
+#if SNAP_PRIV == 0
+    .quad 0xdf, 0x200000cf, 0x200000df
+#else
+    .quad 0xcf, 0, 0x200000cf
+#endif
+    .zero 4096 - 24
+#endif
     .section .bss
+#ifdef SNAP_VMASK
+timer_seen: .space 16 * 8
+#endif
     .balign 16
 sentinels: .space 16 * 8
     .balign 16

@@ -2,14 +2,14 @@
 
 `kmh-checkpoint` runs current-source QEMU with 1, 2 or 16 Kunminghu harts, TCG,
 VLEN=128 and 512 MiB DDR. It exercises native-v3 CPU/platform firmware and
-one untranslated slot-0 my-virtio-blk. All nine cases are manual: normal MR,
+one untranslated slot-0 my-virtio-blk. All eleven cases are manual: normal MR,
 schedule, default-branch and `--full` selection exclude them.
 
 | Case | Required checks |
 | --- | --- |
 | `kmh-checkpoint-cpu` | Ordinary baseline, S and U round trips, selected GPR/FPR/vector/CSR and APLIC/IMSIC/timer checks, real ecall/trap/mret, save-and-continue, second slice after restore, short interval after restore, QMP save |
 | `kmh-checkpoint-blk` | Baseline, IRQ-driven read before save with queue index=1, native directory/backing identity, fresh-process Zstd and raw DDR restore, `checkpoint-load` entry, no device reinitialization, write/FLUSH/readback/reset, persisted 512 bytes and immutable frozen disk |
-| `kmh-checkpoint-invalid` | Reject truncated/corrupt/trailing Zstd, wrong RAM size, damaged entry/firmware, backing size/SHA256 mismatch, mismatched topology, corrupted last-hart record/VLEN/mode, wrong bitmap/leader/layout, external stub and unsupported M/virtualized/VS-file QMP saves |
+| `kmh-checkpoint-invalid` | Reject truncated/corrupt/trailing Zstd, wrong RAM size, damaged entry/firmware, backing size/SHA256 mismatch, mismatched topology, corrupted last-hart record/VLEN/mode, wrong bitmap/leader/layout, external stub and unsupported M-mode QMP saves; V=1 and active VS files must succeed |
 | `kmh-checkpoint-linux-ext4` | Boot and mount ext4, slice with the mount retained, resume ordinary BusyBox shell, real `ls -l`, aligned O_DIRECT read/write/fsync/readback, create a new file, real `umount` and `/proc/mounts` check, offline fsck and persisted file bytes |
 
 Each of the four base cases also runs as `-dual` with `-smp 2`. CPU fixtures
@@ -44,6 +44,9 @@ The `kmh-checkpoint` build profile enables my-virtio and Zstd in
 `bundle-kmh-checkpoint/`. Other profiles retain their existing configuration.
 Guest C/assembly and the unpack utility are built from this checkout, with
 source, compiler and output hashes in `kmh-checkpoint/fixtures.json`.
+`qemu.log` retains the raw UART; per-command `.stderr.log` retains host
+diagnostics. Acceptance reads both streams without interleaving host messages
+into guest marker bytes.
 No local `tests/checkpoint/` runner is required.
 
 ## Fixed software inputs
@@ -80,8 +83,8 @@ Directory metadata may be cached, so `ls` alone is not the device I/O check.
 Offline `e2fsck -fn` and debugfs export verify that the new bytes and new file
 actually reached the replay disk after successful unmount.
 
-The native directory must have the explicit native/blk/backing sections
-`[5, 2, 3]`. Only protocol state and backing size/SHA256 are serialized;
+CPU-only images have native section `[5]`; blk images have the explicit
+native/blk/backing sections `[5, 2, 3]`. Only protocol state and backing size/SHA256 are serialized;
 QEMU objects and the disk's contents are not sections in this directory.
 The guest's CPU/IRQ/data checks establish functional recovery; a host log
 message alone cannot establish hardware portability.
@@ -94,3 +97,60 @@ filesystem checks and cleanup records remain in `results/` and `reports/`.
 Large RAM images and disk copies are never uploaded as GitLab artifacts.
 The build tree and read-only input copies can be removed after preserving
 these records; keep the build bundle if immediate replay is needed.
+
+## Virtualized CPU and H + STREAM acceptance
+
+`kmh-checkpoint-cpu-v1` covers VS, VU, two-hart mixed V=0/V=1, two VS harts,
+and 16 VS harts. It checks independent HS/VS banks, GPR/FPR/vector/RAM,
+Sv39 plus Sv39x4 translation, actual ecall/mret and virtual timer/sret,
+selected and unselected guest IMSIC files, continue, QMP, reslice and interval.
+A failed output commit must leave live VS execution intact and no valid output;
+a loader-seeded nonzero page must be cleared by the saved zero DDR data.
+The host independently reads each ABI3 record and its saved V/return mode.
+Invalid cases also reject mismatched ABI3/file metadata, return mode, VGEIN,
+VSIREG file numbers, operation kinds and selector/address bounds.
+
+`kmh-checkpoint-h-stream` uses five-stage fw_jump, outer Image at 0x80400000,
+pmem rootfs/workload at 0x3c0000000/0x3e0000000 and trigger at 0x90000000.
+The Image is losslessly ELF-wrapped solely to preserve that fixed load address.
+Outer RAM is 16 GiB with two harts; inner RAM is 2 GiB with one vCPU.
+Semihosting is disabled in both producer and restore: OpenSBI must retain the
+real UART console, without a host file descriptor saved in guest memory.
+The locked workload contains the existing static STREAM binary, an inner
+Linux Image, KVM-capable QEMU, a small initramfs and the host runner.
+It explicitly requires `/dev/kvm`, `-accel kvm -cpu host`, pins the vCPU to
+physical hart1 and host tasks to physical hart0, and sets `OMP_NUM_THREADS=1`. The launcher reads `/proc/cpuinfo` to map physical harts
+to Linux CPU IDs, including OpenSBI cold-boot on hart1; taskset never assumes
+that Linux CPU1 is physical hart1.
+
+A full no-checkpoint baseline must complete first. QMP then stops a second
+run and samples both harts with a 120-second bound using the existing monitor
+V and PC fields. Hart0 must have V=0; hart1 must have V=1 and a PC inside the
+locked STREAM Add/Scale/Triad loop instructions. Wrong samples, M-mode save
+attempts and transient pending external IRQs are resumed and retried. Saving
+must precede STREAM completion. Independently decoded CPU records must match
+both stopped PCs/V, report five guest files, and confirm U/S on hart0 and VU
+on hart1 with consistent MPP/MPV. No extra monitor privilege output is needed.
+The producer exits, and a new process restores with only `-bios` plus matching
+machine/CPU/SMP/RAM. It receives no original kernel, firmware, DTB or disk.
+The same recorded PID must exit zero with Copy/Scale/Add/Triad, `Solution
+Validates`, guest PASS and successful host task `TEST DONE`. Linux/STREAM
+startup banners in the restore log fail acceptance. QMP quits only after
+successful host completion, preserving a zero process exit.
+
+The new workload asset is **local-only, not published**. Its exact size and
+SHA256 are locked in `images.lock.json`; run this manual case with
+`--asset kmh_h_stream_workload=/absolute/path/to/workload.ext4` plus normal
+locked asset paths or JF inputs. No remote path is assumed. The existing
+fw_jump/rootfs and the outer XiangShan Image use fixed v0.9.99 inputs.
+Use `kmh-checkpoint/prepare-h-stream.py` with explicit `--stream`,
+`--inner-qemu`, `--guest-kernel`, `--busybox-cpio`, `--task-runner`, `--memread`
+and a fresh `--out` to assemble a new workload offline. It records every input
+and output hash; a rebuilt artifact requires an explicit lock refresh.
+The direct preparation sources, software hashes, commands and complete logs
+are retained in workspace `test-artifacts/kmh-v1-h-stream-20261117/`.
+Set `BOSC_CI_KEEP_CHECKPOINT=1` for a local delivery run to retain the final
+compressed image; ordinary CI cleans its DDR image with the owned scratch tree.
+
+XSV validation is host importer and reset-release sequencing only. No PLDM
+DUT compilation or hardware run is part of this acceptance.

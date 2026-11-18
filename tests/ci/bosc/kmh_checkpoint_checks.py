@@ -8,14 +8,18 @@ from common import HERE, read_json
 
 ASSETS = {"video_kernel", "video_socket_firmware", "kmh_checkpoint_initrd"}
 EXPECTED = {
+    "h-stream": ["baseline", "stopped-compute-v1", "cpu-records", "fresh-bios-restore", "same-stream-validates"],
+    "cpu-v1": ["baseline", "vs", "vu", "mixed", "dual-v1", "sixteen-v1", "continue",
+               "reslice", "interval", "qmp", "failed-save-continue", "zero-ram-restore"],
     "cpu-smoke": ["create", "restore"],
     "cpu": ["baseline", "s-mode", "u-mode", "continue", "reslice", "interval", "qmp"],
     "blk": ["baseline", "create", "native-directory", "zstd-restore", "disk-data",
             "raw-restore", "load-property", "frozen-unchanged"],
     "invalid": ["truncated", "corrupt", "trailing", "wrong-ram", "bad-entry", "bad-firmware",
                 "disk-size", "disk-sha256", "topology-mismatch", "bad-cpu-record", "bad-vlen", "bad-mode", "bad-virtual",
-                "bad-hartid", "bad-bitmap", "bad-leader", "bad-layout", "external-stub", "unsupported-m",
-                "unsupported-bad-m", "unsupported-bad-virt", "unsupported-bad-vs-file"],
+                "bad-abi3", "bad-files", "bad-return", "bad-vgein",
+                "bad-hartid", "bad-bitmap", "bad-leader", "bad-layout", "bad-vs-file", "bad-op-kind", "bad-op-address", "external-stub", "unsupported-m",
+                "unsupported-bad-m", "supported-virt", "supported-vs-file"],
     "linux-ext4": ["create-mounted", "native-directory", "restore-shell", "direct-read",
                    "direct-write-read", "umount", "fsck", "persisted-data", "frozen-unchanged"],
 }
@@ -76,3 +80,14 @@ def evidence_assertions(case, evidence, checks):
             evidence.get("direct_io") is not True or evidence.get("unmounted") is not True
             or evidence.get("fsck_exit") != 0):
         raise ValueError("missing Linux direct I/O/unmount evidence")
+
+    if case["scenario"] == "h-stream":
+        from kmh_h_stream import LOOPS
+        stream_sha = specs["kmh_h_stream_workload"]["components"]["package/stream/bin/stream_c"]["sha256"]
+        if (evidence.get("stream_sha256") != stream_sha or evidence.get("stream_continued") is not True or evidence.get("stream_threads") != 1
+                or evidence.get("stream_guest_exit") != 0 or evidence.get("stream_host_exit") != 0
+                or evidence.get("stream_saved_virt") != [0, 1] or evidence.get("portable_sections") != [5]
+                or type(evidence.get("stream_pid")) is not int or evidence["stream_pid"] < 1
+                or type(evidence.get("stream_compute_pc")) is not int
+                or not any(lo <= evidence["stream_compute_pc"] < hi for lo, hi in LOOPS)):
+            raise ValueError("missing stopped V=1/same STREAM completion evidence")

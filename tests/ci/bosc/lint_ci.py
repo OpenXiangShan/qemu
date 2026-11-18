@@ -50,10 +50,11 @@ def validate_cases(cases, assets):
                 raise ValueError("invalid virtio-video case/assets: " + case["id"])
         if case["kind"] == "kmh-checkpoint":
             from kmh_checkpoint_checks import ASSETS, EXPECTED
+            from kmh_h_stream import ASSETS as H_STREAM_ASSETS
             if (case["owner"] != "kmh" or case["group"] != "kmh-checkpoint"
                     or case.get("scenario") not in EXPECTED or case["tier"] != "manual"
                     or case["timeout"] < 120 or case.get("harts", 1) not in (1, 2, 16)
-                    or set(case["assets"]) != (ASSETS if case["scenario"] == "linux-ext4" else set())):
+                    or set(case["assets"]) != (ASSETS if case["scenario"] == "linux-ext4" else H_STREAM_ASSETS if case["scenario"] == "h-stream" else set())):
                 raise ValueError("invalid Kunminghu checkpoint scenario/assets: " + case["id"])
         if case["kind"] == "checkpoint":
             from checkpoint_checks import EXPECTED

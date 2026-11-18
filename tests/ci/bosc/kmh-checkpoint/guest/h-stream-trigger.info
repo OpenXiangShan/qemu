@@ -1,0 +1,13 @@
+[cmd]
+start_addr: 0x90000000
+guest_start_addr: 0x90400000
+[cmd_end]
+[task]
+GLOBAL_CFG="-h off -c x -r off -p on"
+CASE_H_STREAM_CMD<<EOF
+exec /opt/run-host.sh
+EOF
+CASE_H_STREAM_CFG="-c x"
+[task_end]
+[guest_task]
+[guest_task_end]

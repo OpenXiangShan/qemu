@@ -61,7 +61,7 @@ def doctor(work, cases):
     checkpoint = any(c["kind"] in ("checkpoint", "kmh-checkpoint") for c in cases)
     if checkpoint:
         required += ["riscv64-linux-gnu-gcc", "riscv64-linux-gnu-objcopy", "zstd"]
-    if any(c.get("scenario") in ("linux-v2", "linux-litmus", "linux-ext4") for c in cases):
+    if any(c.get("scenario") in ("linux-v2", "linux-litmus", "linux-ext4", "h-stream") for c in cases):
         required += ["debugfs", "mke2fs", "cp", "e2fsck", "riscv64-linux-gnu-ld"]
     tools = {tool: shutil.which(tool) for tool in required}
     errors = [f"missing tool: {key}" for key, value in tools.items() if not value]

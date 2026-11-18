@@ -221,7 +221,7 @@ class KunminghuCheckpointTests(unittest.TestCase):
     def test_manual_selection_and_group(self):
         import ci
         ids = {c["id"] for c in self.cases}
-        self.assertEqual(len(ids), 9)
+        self.assertEqual(len(ids), 11)
         for name in ("hw/riscv/xiangshan_kmh_checkpoint.c", "my-virtio-lib/virtio_checkpoint.c",
                      "third_party/kmh-portable-restore/native.c", "tests/ci/bosc/kmh_checkpoint_runner.py"):
             for extended in (False, True):
@@ -233,6 +233,22 @@ class KunminghuCheckpointTests(unittest.TestCase):
                 "ci.py", "select", "--group", "kmh-checkpoint", "--work-dir", tmp]):
             self.assertEqual(ci.main(), 0)
             self.assertEqual(set(assets.read_json(Path(tmp) / "selected-tests.json")["selected"]), ids)
+
+    def test_h_stream_registers_without_privilege_dump(self):
+        from kmh_h_stream import registers
+        qmp = unittest.mock.Mock()
+        qmp.call.return_value = ("CPU#1\n V       1\n pc       000000000001247c\n"
+                                 " mhartid  0000000000000001\n")
+        snapshot = registers(qmp, 1)
+        self.assertEqual((snapshot["hart"], snapshot["virt"], snapshot["pc"]),
+                         (1, 1, 0x1247c))
+        qmp.call.assert_called_once_with("human-monitor-command",
+                                        command_line="info registers", cpu_index=1)
+        with self.assertRaisesRegex(AssertionError, "wrong hart"):
+            registers(qmp, 0)
+        qmp.call.return_value = "mhartid 1\npc 1247c\n"
+        with self.assertRaisesRegex(AssertionError, "missing monitor CPU field: V"):
+            registers(qmp, 1)
 
     def test_profile_and_manifest_contract(self):
         import build
@@ -253,6 +269,7 @@ class KunminghuCheckpointTests(unittest.TestCase):
 
     def test_evidence_rejects_partial_or_forged_success(self):
         from kmh_checkpoint_checks import EXPECTED, evidence_assertions
+        specs = assets.read_json(HERE / "images.lock.json")["assets"]
         for case in self.cases:
             evidence = dict(scenario=case["scenario"], check_count=len(EXPECTED[case["scenario"]]),
                             commands=2, scratch_cleaned=True, guest_exit=0, qemu_sha256="a" * 64,
@@ -261,7 +278,18 @@ class KunminghuCheckpointTests(unittest.TestCase):
                             frozen_unchanged=True, portable_sections=[5, 2, 3],
                             persisted_bytes=4096 if case["scenario"] == "linux-ext4" else 512,
                             direct_io=True, unmounted=True, fsck_exit=0)
+            if case["scenario"] == "h-stream":
+                evidence.update(stream_continued=True, stream_threads=1, stream_guest_exit=0,
+                                stream_host_exit=0, stream_saved_virt=[0, 1], portable_sections=[5],
+                                stream_pid=37, stream_compute_pc=0x12482,
+                                stream_sha256=specs["kmh_h_stream_workload"]["components"]["package/stream/bin/stream_c"]["sha256"])
             checks = [dict(id=name, status="PASS") for name in EXPECTED[case["scenario"]]]
+            if case["scenario"] == "h-stream":
+                for edits in ({"stream_continued": False}, {"stream_saved_virt": [0, 0]},
+                              {"stream_compute_pc": 0x105fa}, {"stream_guest_exit": 1},
+                              {"stream_host_exit": 1}, {"stream_sha256": "0" * 64}):
+                    with self.assertRaises(ValueError):
+                        evidence_assertions(case, dict(evidence, **edits), checks)
             evidence_assertions(case, evidence, checks)
             for edits in ({"logs": {}}, {"commands": True}, {"scratch_cleaned": False},
                           {"guest_exit": 1}, {"check_count": 0}):

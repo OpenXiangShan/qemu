@@ -163,7 +163,7 @@ release 升级通过独立制品验证和锁文件 MR，普通 MR 不使用 late
 
 ## 首批覆盖和结果
 
-共 50 个自动执行单元（含 extended，不含 7 个 BOSC 和 4 个 Kunminghu 手动 checkpoint）：原有 9 个 Linux 配置、5 个原生 IOMMU Linux
+共 50 个自动执行单元（含 extended，不含 7 个 BOSC 和 11 个 Kunminghu 手动 checkpoint）：原有 9 个 Linux 配置、5 个原生 IOMMU Linux
 配置、9 个 DID mapper Linux 配置、1 个 ITGen、4 个 qtest 可执行文件，以及
 16 个 libqemu 用例，以及 6 个 virtio-video 用例；qtest 共 38 个子测试。MR 最多选中 39 个执行单元，
 其余 11 个配置属于 extended；具体层级以 cases.json 为准。
@@ -387,3 +387,8 @@ python3 tests/ci/bosc/ci.py all --group kmh-checkpoint --jobs 8
 独立构建启用 my-virtio/Zstd，使用 512 MiB DDR。Linux 恢复后运行普通 shell 的
 ls、O_DIRECT 读写、创建文件与 umount，再离线检查磁盘。镜像从固定 JF 输入取得；
 逐项断言、覆盖边界、输入与清理方式见 [KMH-CHECKPOINT.md](KMH-CHECKPOINT.md)。
+
+Kunminghu 手动组还包含 `kmh-checkpoint-cpu-v1`（VS/VU、混合 V、16 核）和
+`kmh-checkpoint-h-stream`（外层双核 KVM、内层单 vCPU STREAM）。H + STREAM
+新增的工作负载固定输入尚未发布，必须显式提供锁定文件；详见
+[KMH-CHECKPOINT.md](KMH-CHECKPOINT.md#virtualized-cpu-and-h--stream-acceptance)。

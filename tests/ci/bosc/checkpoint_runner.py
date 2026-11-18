@@ -52,13 +52,20 @@ class CheckpointRun:
         self.commands.append(command)
         write_json(self.directory / "commands.json", self.commands)
         write_json(self.directory / (name + ".command.json"), command)
-        with log.open("ab") as stream:
+        # Some boards report per-hart completion from a vCPU thread while
+        # another hart writes its UART byte by byte. Preserve separate raw
+        # streams so host diagnostics cannot split a guest PASS marker.
+        separate = getattr(self, "separate_stderr", False)
+        with log.open("ab") as stream, contextlib.ExitStack() as stack:
+            errors = self.directory / (name + ".stderr.log") if separate else None
+            error_stream = stack.enter_context(errors.open("wb")) if errors else subprocess.STDOUT
             proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=stream,
-                                    stderr=subprocess.STDOUT, start_new_session=True)
+                                    stderr=error_stream, start_new_session=True)
             def text():
                 with log.open("rb") as src:
                     src.seek(offset)
-                    return src.read().decode(errors="replace")
+                    serial = src.read().decode(errors="replace")
+                return serial + ("\n" + errors.read_text(errors="replace") if errors else "")
             try:
                 yield proc, text
             finally:

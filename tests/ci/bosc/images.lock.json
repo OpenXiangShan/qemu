@@ -274,6 +274,46 @@
       "source": "Unchanged initramfs used by locked iommu_kernel; Kunminghu CI extracts only the static BusyBox and constructs its own /init from current test sources.",
       "license": "GPL-2.0-only (BusyBox)",
       "publication": "metadata-verified-20261116"
+    },
+    "kmh_h_stream_kernel": {
+      "path": "st-release-v0.9.99/xiangshan/Image",
+      "size": 29575680,
+      "sha256": "1162d06c684404d9e54a79ab9a46fed36b9f3e511019ce1afd016d25bde9872e",
+      "source": "Kunminghu KVM STREAM fixed input; see KMH-CHECKPOINT.md",
+      "jf_path": "xs-sw/st-release/v0.9.99/xiangshan/Image"
+    },
+    "kmh_h_stream_workload": {
+      "path": "kmh-h-stream/20261117/workload.ext4",
+      "size": 100663296,
+      "sha256": "c01efcc14a7cfe88fb4310bc674040d5dc82b088ebeb816326cbe9e22e226178",
+      "source": "Kunminghu KVM STREAM fixed input; see KMH-CHECKPOINT.md",
+      "publication": "local-only-not-published",
+      "publication_note": "Supply this exact locked workload via --asset; no remote publication was requested.",
+      "components": {
+        "bin/qemu-system-riscv64": {
+          "size": 15497512,
+          "sha256": "10cdcacdef06a58635507ddaf517edf77bc97b65b0e9c04980238ede55d4d0a1"
+        },
+        "guest.Image": {
+          "size": 20198400,
+          "sha256": "d1d4fcf753129218fcb3712756030d5aee3541e228102f23b89e311c0206fdc5"
+        },
+        "guest.cpio": {
+          "size": 2259968,
+          "sha256": "45a85593bd467839078b8431d7bf4276d8a7f3de86369e4ab59dc9605b4fb3bf"
+        },
+        "package/stream/bin/stream_c": {
+          "size": 768256,
+          "sha256": "66d20fbb4a9ea93364cfacdac49cd769f98314ad65124aa24966a2f5077c2d01"
+        }
+      },
+      "fixture_sources": {
+        "h-stream-host.sh": "2e88c850a81e0a5e3e422fb58c089911a9d2556eac37908b98a9cd3172745214",
+        "h-stream-runner.c": "9b9ebfda44391cf8ff5198d3ebe0f0a7896bf7ac9cad9d569b2381635b90e9c2",
+        "h-stream-workload-run.sh": "1130780529ea67bd17249289b2b2dfd2c8f414c7e53a1ff1ca0f9edc1d85ab92",
+        "h-stream-trigger.info": "a620cdd7d9342c9735707fffdcf8673e076c87e0baba90ea3f3bfd115e814116",
+        "h-stream-guest-init.sh": "a210df45b32cfff9c6afebc652ec5d78179f99b76556e59462800b03d2d34061"
+      }
     }
   }
 }
