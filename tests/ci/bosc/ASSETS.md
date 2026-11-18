@@ -247,3 +247,38 @@ manifest、SHA256SUMS 和本轮验证索引也在同一 JF 版本目录发布。
 使用当前源码编译测试 helper 和生成新的 /init，不运行归档中的原始 /init。
 2026-11-16 已独立发布并校验远端 metadata；同目录 `provenance.json` 记录来源。
 没有上传切片或可写盘作为 CI 的固定输入：每次均由当前 QEMU 制作并恢复。
+
+## Kunminghu KVM + STREAM checkpoint 工作负载（2026-11-18）
+
+`kmh_h_stream_workload` 使用已验收的原始 `workload.ext4`，发布字节不变：
+
+| 项目 | 固定值 |
+| --- | --- |
+| JF 版本目录 | `hejian-workspace/guoyaxing/qemu-ci/checkpoint/kunminghu/h-stream/20261118/c01efcc14a7c/` |
+| 文件 | `workload.ext4` |
+| 大小 | 100,663,296 bytes（96 MiB） |
+| SHA256 | `c01efcc14a7cfe88fb4310bc674040d5dc82b088ebeb816326cbe9e22e226178` |
+
+发布前检查全部目标，上传后核验远端 size/SHA256；已有不同内容时拒绝覆盖。
+锁文件保留原离线 `path`、size/SHA256、组件和 fixture 源码 hash，仅补入
+真实 `jf_path` 和发布状态。`fw_jump`、`rootfs`、`kmh_h_stream_kernel`
+继续复用锁定的 v0.9.99 输入，无需重新发布或本地覆盖。全部 checkpoint
+用例仍为 manual，不参与自动 MR、schedule 或 `--full` 选测。
+
+同目录的 `provenance.json` 和 `source-evidence.tar.gz` 保存组件逐项校验、
+QEMU `6b21b8c3c203b34b78beca769cb6e83c85c28322` 的准备脚本/CI 源码及许可证、
+workload-builder helper 源码快照、历史准备命令/日志和验收来源。内层 QEMU、
+Linux、BusyBox、STREAM 均为固定预编译组件；本轮未保留其完整原始构建源码、
+准确构建 commit、ELF/map 和完整构建日志，不声称可从干净源码精确复现。
+历史 `preparer-final02` 验证打包流程，其 ext4 UUID/时间/hash 与发布文件不同；
+重新生成镜像必须显式更新锁，不能替换已验收的固定字节。
+
+本次发布和正式 CI 验证记录位于 workspace
+`test-artifacts/kmh-h-stream-jf-publish-20261118/`。
+`publish-inputs.published.json` 保存上传后的远端 metadata；
+`ci/asset-evidence/kmh-checkpoint.json`、`ci/reports/kmh-checkpoint/` 和
+`validation.json` 分别记录空缓存下载、当前源码运行及汇总。
+JF 版本目录中的锁文件、manifest、SHA256SUMS 和验证索引保存发布契约。
+下载使用现有用户 JF 认证；GitLab 专用只读 token、线上 pipeline 和 PLDM
+硬件验收需要分别核验。旧 pipeline 重试仍使用旧锁文件，须使用包含本次
+发布更新的新提交。

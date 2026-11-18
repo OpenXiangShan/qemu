@@ -284,11 +284,12 @@
     },
     "kmh_h_stream_workload": {
       "path": "kmh-h-stream/20261117/workload.ext4",
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/checkpoint/kunminghu/h-stream/20261118/c01efcc14a7c/workload.ext4",
       "size": 100663296,
       "sha256": "c01efcc14a7cfe88fb4310bc674040d5dc82b088ebeb816326cbe9e22e226178",
       "source": "Kunminghu KVM STREAM fixed input; see KMH-CHECKPOINT.md",
-      "publication": "local-only-not-published",
-      "publication_note": "Supply this exact locked workload via --asset; no remote publication was requested.",
+      "publication": "metadata-verified-20261118",
+      "publication_note": "Published unchanged accepted workload; existing user JF authentication verified size/SHA256 metadata. Source and prebuilt-component provenance limits are recorded in provenance.json and ASSETS.md; GitLab token/pipeline and PLDM hardware are not separately verified.",
       "components": {
         "bin/qemu-system-riscv64": {
           "size": 15497512,

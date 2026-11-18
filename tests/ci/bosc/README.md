@@ -390,5 +390,5 @@ ls、O_DIRECT 读写、创建文件与 umount，再离线检查磁盘。镜像�
 
 Kunminghu 手动组还包含 `kmh-checkpoint-cpu-v1`（VS/VU、混合 V、16 核）和
 `kmh-checkpoint-h-stream`（外层双核 KVM、内层单 vCPU STREAM）。H + STREAM
-新增的工作负载固定输入尚未发布，必须显式提供锁定文件；详见
+工作负载固定输入已发布到 JF，正常 JF 配置下无需本地 `--asset` 覆盖；详见
 [KMH-CHECKPOINT.md](KMH-CHECKPOINT.md#virtualized-cpu-and-h--stream-acceptance)。

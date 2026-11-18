@@ -138,11 +138,14 @@ Validates`, guest PASS and successful host task `TEST DONE`. Linux/STREAM
 startup banners in the restore log fail acceptance. QMP quits only after
 successful host completion, preserving a zero process exit.
 
-The new workload asset is **local-only, not published**. Its exact size and
-SHA256 are locked in `images.lock.json`; run this manual case with
-`--asset kmh_h_stream_workload=/absolute/path/to/workload.ext4` plus normal
-locked asset paths or JF inputs. No remote path is assumed. The existing
-fw_jump/rootfs and the outer XiangShan Image use fixed v0.9.99 inputs.
+The accepted workload was published unchanged on 2026-11-18 under
+`hejian-workspace/guoyaxing/qemu-ci/checkpoint/kunminghu/h-stream/20261118/c01efcc14a7c/`.
+`images.lock.json` pins its `jf_path`, size and SHA256. With the normal JF
+configuration, this manual case downloads all four inputs without local
+`--asset` overrides. The existing fw_jump/rootfs and outer XiangShan Image
+reuse fixed v0.9.99 inputs. See `ASSETS.md` for publication evidence and
+prebuilt-component provenance limits. GitLab's dedicated token/pipeline and
+PLDM hardware acceptance are separate from local publication and testing.
 Use `kmh-checkpoint/prepare-h-stream.py` with explicit `--stream`,
 `--inner-qemu`, `--guest-kernel`, `--busybox-cpio`, `--task-runner`, `--memread`
 and a fresh `--out` to assemble a new workload offline. It records every input
