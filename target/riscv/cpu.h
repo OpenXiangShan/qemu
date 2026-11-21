@@ -548,6 +548,7 @@ struct ArchCPU {
     bool checkpoint_restoring;
     void (*checkpoint_return)(RISCVCPU *cpu, target_ulong pc);
     bool (*checkpoint_marker)(RISCVCPU *cpu);
+    bool (*checkpoint_control)(RISCVCPU *cpu, uint32_t insn);
     bool (*checkpoint_interval)(RISCVCPU *cpu, target_ulong pc);
 
     GDBFeature dyn_csr_feature;

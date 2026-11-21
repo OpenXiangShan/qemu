@@ -1821,6 +1821,13 @@ static void xiangshan_kmh_machine_init(MachineState *machine)
                                 memmap[XIANGSHAN_KMH_DRAM].base,
                                 machine->ram);
 
+    if (s->checkpoint_series &&
+        (!s->checkpoint_path || !*s->checkpoint_path || s->checkpoint_exit ||
+         s->checkpoint_interval)) {
+        error_report("checkpoint-series requires checkpoint-path, "
+                     "checkpoint-exit=off and checkpoint-interval=0");
+        exit(1);
+    }
     xiangshan_kmh_checkpoint_init(s);
     s->checkpoint_machine_done.notify = xiangshan_kmh_checkpoint_machine_done;
     qemu_add_machine_init_done_notifier(&s->checkpoint_machine_done);
@@ -2584,6 +2591,14 @@ static void xiangshan_kmh_machine_instance_init(Object *obj)
     s->checkpoint_marker = true;
 }
 
+static bool xiangshan_kmh_get_checkpoint_series(Object *obj, Error **errp)
+{
+    return XIANGSHAN_KMH_MACHINE(obj)->checkpoint_series;
+}
+static void xiangshan_kmh_set_checkpoint_series(Object *obj, bool value, Error **errp)
+{
+    XIANGSHAN_KMH_MACHINE(obj)->checkpoint_series = value;
+}
 static bool xiangshan_kmh_get_checkpoint_exit(Object *obj, Error **errp) { return XIANGSHAN_KMH_MACHINE(obj)->checkpoint_exit; }
 static void xiangshan_kmh_set_checkpoint_exit(Object *obj, bool value, Error **errp) { XIANGSHAN_KMH_MACHINE(obj)->checkpoint_exit = value; }
 static bool xiangshan_kmh_get_checkpoint_marker(Object *obj, Error **errp) { return XIANGSHAN_KMH_MACHINE(obj)->checkpoint_marker; }
@@ -2612,6 +2627,7 @@ static void xiangshan_kmh_machine_class_init(ObjectClass *klass, const void *dat
     mc->valid_cpu_types = valid_cpu_types;
     mc->default_ram_id = "xiangshan.kunminghu.ram";
     mc->checkpoint_save = xiangshan_kmh_machine_checkpoint_save;
+    object_class_property_add_bool(klass, "checkpoint-series", xiangshan_kmh_get_checkpoint_series, xiangshan_kmh_set_checkpoint_series);
     object_class_property_add_str(klass, "checkpoint-path", NULL, xiangshan_kmh_checkpoint_path_set);
     object_class_property_add_str(klass, "checkpoint-load", NULL, xiangshan_kmh_checkpoint_load_set);
     object_class_property_add_str(klass, "checkpoint-stub", NULL, xiangshan_kmh_checkpoint_stub_set);

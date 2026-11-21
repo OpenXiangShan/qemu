@@ -2198,6 +2198,10 @@ void riscv_cpu_do_interrupt(CPUState *cs)
     }
 
     if (!async) {
+        if (cause == RISCV_EXCP_ILLEGAL_INST && cpu->checkpoint_control &&
+            cpu->checkpoint_control(cpu, env->bins)) {
+            return;
+        }
         if (cause == RISCV_EXCP_ILLEGAL_INST && env->bins == 0x0000006b &&
             cpu->checkpoint_marker && cpu->checkpoint_marker(cpu)) {
             cpu_stop_current();

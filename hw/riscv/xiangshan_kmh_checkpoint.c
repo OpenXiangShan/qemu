@@ -26,6 +26,13 @@
 #include "target/riscv/cpu_bits.h"
 #include "target/riscv/internals.h"
 #include "zstd.h"
+#include "qobject/qdict.h"
+#include "qobject/qlist.h"
+#include "qobject/qjson.h"
+#ifdef CONFIG_LINUX
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 
 #define KMH_DRAM_BASE              UINT64_C(0x80000000)
 #define KMH_CPU_RESERVE_SIZE       (64 * MiB)
@@ -72,6 +79,10 @@ typedef struct KmhCheckpointState {
     bool save_bh_scheduled;
     bool saving;
     bool interval_enabled;
+    unsigned save_result;
+    uint64_t save_sequence;
+    bool save_busy;
+    int require_virt_hart;
     uint32_t native_pending_mask;
     RISCVCPU *cpu;
     DeviceState *mtimer;
@@ -148,6 +159,7 @@ static bool kmh_cpu_save_one(XiangshanKmhState *s, RISCVCPU *cpu,
     uint8_t mtimecmp[8];
     env = &cpu->env;
     if (env->priv > PRV_S) {
+        kmh_cpt.save_busy = true;
         error_setg(errp, "native v3 checkpoint requires U/S "
                    "mode on hart %u", hart);
         return false;
@@ -597,6 +609,7 @@ static bool kmh_uart_quiet(XiangshanKmhState *s)
 static bool kmh_quiesce(XiangshanKmhState *s, Error **errp)
 {
     if (!kmh_uart_quiet(s)) {
+        kmh_cpt.save_busy = true;
         error_setg(errp, "checkpoint busy: UART has pending I/O or interrupts");
         return false;
     }
@@ -608,6 +621,7 @@ static bool kmh_quiesce(XiangshanKmhState *s, Error **errp)
             if (!my_virtio_blk_checkpoint_inflight()) break;
         }
         if (my_virtio_blk_checkpoint_quiesce() || my_virtio_blk_checkpoint_inflight()) {
+            kmh_cpt.save_busy = true;
             error_setg(errp, "checkpoint busy: my-virtio inflight != 0");
             return false;
         }
@@ -615,6 +629,7 @@ static bool kmh_quiesce(XiangshanKmhState *s, Error **errp)
     }
 #endif
     if (!kmh_aia_quiet(s)) {
+        kmh_cpt.save_busy = true;
 #ifdef CONFIG_MY_VIRTIO
         if (s->my_virtio_blk) my_virtio_blk_checkpoint_resume();
 #endif
@@ -785,6 +800,8 @@ out:
     return ok;
 }
 
+#include "xiangshan_kmh_checkpoint_series.c.inc"
+
 bool xiangshan_kmh_checkpoint_save(XiangshanKmhState *s, const char *path,
                                    Error **errp)
 {
@@ -806,8 +823,28 @@ bool xiangshan_kmh_checkpoint_save(XiangshanKmhState *s, const char *path,
         return false;
     }
     kmh_cpt.saving = true;
-    ok = kmh_quiesce(s, errp) && kmh_cpu_save(s, errp) &&
-         kmh_prepare_directory(s, errp) && kmh_zstd_save(s, path, errp);
+    kmh_cpt.save_busy = false;
+    if (kmh_cpt.require_virt_hart == -2) {
+        error_setg(errp, "invalid requested V=1 hart");
+        ok = false;
+    } else if (kmh_cpt.require_virt_hart >= 0 &&
+        !RISCV_CPU(cpu_by_arch_id(kmh_cpt.require_virt_hart))->env.virt_enabled) {
+        kmh_cpt.save_busy = true;
+        error_setg(errp, "checkpoint busy: requested hart is outside V=1");
+        ok = false;
+    } else {
+        ok = kmh_quiesce(s, errp) && kmh_cpu_save(s, errp) &&
+             kmh_prepare_directory(s, errp);
+    }
+    kmh_cpt.require_virt_hart = -1;
+    if (ok) {
+        ok = s->checkpoint_series ? kmh_series_save(s, errp) :
+             kmh_zstd_save(s, path, errp);
+    }
+    kmh_cpt.save_result = ok ? 1 : (kmh_cpt.save_busy ? 2 : 3);
+    if (ok) {
+        kmh_cpt.save_sequence++;
+    }
 #ifdef CONFIG_MY_VIRTIO
     if (s->my_virtio_blk) my_virtio_blk_checkpoint_resume();
 #endif
@@ -920,6 +957,12 @@ bool xiangshan_kmh_checkpoint_marker(CPURISCVState *env)
 {
     XiangshanKmhState *s = kmh_cpt.machine;
     if (!s || !s->checkpoint_marker || !s->checkpoint_path || kmh_cpt.saving) return false;
+    kmh_cpt.trigger_hartid = env->mhartid;
+    kmh_cpt.require_virt_hart = -1;
+    if (env->gpr[10] == UINT64_C(0x5853435054)) {
+        kmh_cpt.require_virt_hart = env->gpr[11] < kmh_cpt.active_hart_count ?
+                                   env->gpr[11] : -2;
+    }
     env->pc += 4;
     if (!kmh_schedule_save(s, s->checkpoint_path)) {
         env->pc -= 4;
@@ -985,7 +1028,28 @@ void xiangshan_kmh_checkpoint_init(XiangshanKmhState *s)
 {
     memset(&kmh_cpt, 0, sizeof(kmh_cpt));
     kmh_cpt.machine = s;
+    kmh_cpt.require_virt_hart = -1;
     kmh_cpt.interval_enabled = s->checkpoint_interval != 0;
+    if (s->checkpoint_series) {
+        /* mkdir is exclusive: never adopt or overwrite another producer's set. */
+        if (g_mkdir_with_parents(s->checkpoint_path, 0755) < 0) {
+            error_report("cannot create checkpoint series: %s", strerror(errno));
+            exit(1);
+        }
+        GDir *dir = g_dir_open(s->checkpoint_path, 0, NULL);
+        if (!dir || g_dir_read_name(dir)) {
+            error_report("checkpoint series directory must be empty");
+            exit(1);
+        }
+        g_dir_close(dir);
+        g_autofree char *lock = g_build_filename(s->checkpoint_path, ".producer", NULL);
+        int fd = open(lock, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) {
+            error_report("checkpoint series already owned: %s", strerror(errno));
+            exit(1);
+        }
+        close(fd);
+    }
     kmh_cpt.cpu = RISCV_CPU(cpu_by_arch_id(0));
     kmh_cpt.mtimer = s->soc.mtimer;
     kmh_cpt.num_aplic = 0;
@@ -1007,7 +1071,9 @@ void xiangshan_kmh_checkpoint_init(XiangshanKmhState *s)
         cpu->checkpoint_opaque = s;
         cpu->checkpoint_return = kmh_checkpoint_return;
         cpu->checkpoint_marker = xiangshan_kmh_checkpoint_marker_cpu;
-        cpu->checkpoint_count = hart == 0 && s->checkpoint_interval != 0;
+        cpu->checkpoint_control = kmh_guest_control;
+        /* The guest query ABI exposes execution counts on every hart. */
+        cpu->checkpoint_count = true;
         cpu->checkpoint_interval = xiangshan_kmh_checkpoint_interval_cpu;
     }
 }

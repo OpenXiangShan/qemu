@@ -203,6 +203,7 @@ typedef struct XiangshanKmhState {
     uint64_t checkpoint_next;
     bool checkpoint_exit;
     bool checkpoint_marker;
+    bool checkpoint_series;
     Notifier checkpoint_machine_done;
 } XiangshanKmhState;
 
