@@ -317,6 +317,11 @@ int my_virtio_blk_checkpoint_resume(void)
     return my_blk_instance ? virtio_checkpoint_resume(my_blk_instance->handle) : VIRTIO_CHECKPOINT_EINVALID;
 }
 
+const char *my_virtio_blk_checkpoint_image_path(void)
+{
+    return my_blk_instance ? my_blk_instance->image_path : NULL;
+}
+
 int my_virtio_blk_checkpoint_backing(uint64_t *bytes, uint8_t sha256[32])
 {
     g_autoptr(GChecksum) sum = NULL;

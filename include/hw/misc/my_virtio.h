@@ -26,6 +26,7 @@ int my_virtio_blk_checkpoint_load(const void *buf, size_t len);
 int my_virtio_blk_checkpoint_inflight(void);
 int my_virtio_blk_checkpoint_quiesce(void);
 int my_virtio_blk_checkpoint_resume(void);
+const char *my_virtio_blk_checkpoint_image_path(void);
 int my_virtio_blk_checkpoint_backing(uint64_t *bytes, uint8_t sha256[32]);
 void my_virtio_net_create(hwaddr start, hwaddr size, qemu_irq irq,
                           const char *hostfwd, const char *network,
