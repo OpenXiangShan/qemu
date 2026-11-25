@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Static ELF indexes and reports for the RV64 system-mode appcov plugin."""
+import argparse
+import bisect
+import configparser
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+
+from elftools.elf.elffile import ELFFile
+
+VERSION = 1
+RECORD = struct.Struct('<QIB3x')
+DISASM = re.compile(r'^\s*([0-9a-f]+):\s+([0-9a-f]{4,16})\s+(.+)$')
+
+
+def sha256(path):
+    with open(path, 'rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+
+
+def build_id(elf):
+    for section in elf.iter_sections():
+        if section['sh_type'] == 'SHT_NOTE':
+            for note in section.iter_notes():
+                if note['n_type'] == 'NT_GNU_BUILD_ID':
+                    return note['n_desc']
+    return None
+
+
+def signed(value, bits):
+    return value - (1 << bits) if value & (1 << (bits - 1)) else value
+
+
+def control(op, size, pc):
+    """(kind, direct destination) from RISC-V encoding, never mnemonic aliases."""
+    if size == 4:
+        tag = op & 0x7f
+        if tag == 0x63:
+            imm = ((op >> 31) << 12 | ((op >> 7) & 1) << 11 |
+                   ((op >> 25) & 63) << 5 | ((op >> 8) & 15) << 1)
+            return 'conditional', pc + signed(imm, 13)
+        if tag == 0x6f:
+            imm = ((op >> 31) << 20 | ((op >> 12) & 255) << 12 |
+                   ((op >> 20) & 1) << 11 | ((op >> 21) & 1023) << 1)
+            return 'call' if ((op >> 7) & 31) else 'jump', pc + signed(imm, 21)
+        if tag == 0x67:
+            return 'indirect', None
+        if tag == 0x73 and op in (0x73, 0x100073, 0x10200073, 0x30200073):
+            return 'trap', None
+    elif size == 2:
+        q, f = op & 3, op >> 13
+        if q == 1 and f in (6, 7):
+            imm = (((op >> 12) & 1) << 8 | ((op >> 10) & 3) << 3 |
+                   ((op >> 5) & 3) << 6 | ((op >> 3) & 3) << 1 |
+                   ((op >> 2) & 1) << 5)
+            return 'conditional', pc + signed(imm, 9)
+        if q == 1 and f == 5:
+            imm = (((op >> 12) & 1) << 11 | ((op >> 11) & 1) << 4 |
+                   ((op >> 9) & 3) << 8 | ((op >> 8) & 1) << 10 |
+                   ((op >> 7) & 1) << 6 | ((op >> 6) & 1) << 7 |
+                   ((op >> 3) & 7) << 1 | ((op >> 2) & 1) << 5)
+            return 'jump', pc + signed(imm, 12)
+        if q == 2 and f == 4 and ((op >> 2) & 31) == 0:
+            return ('trap' if op == 0x9002 else 'indirect'), None
+    return 'linear', None
+
+
+def debug_file_matches(elf, debug):
+    if build_id(elf) and build_id(debug) != build_id(elf):
+        raise ValueError('debug file Build ID does not match ELF')
+    original = {s.name: s for s in elf.iter_sections() if s['sh_flags'] & 4}
+    for name, section in original.items():
+        other = debug.get_section_by_name(name)
+        if other is None or other['sh_addr'] != section['sh_addr'] or other['sh_size'] != section['sh_size']:
+            raise ValueError('debug file executable layout does not match ELF')
+    if not build_id(elf):
+        link = elf.get_section_by_name('.gnu_debuglink')
+        if link is None:
+            raise ValueError('separate debug file requires a Build ID or .gnu_debuglink')
+        import zlib
+        expected = struct.unpack('<I', link.data()[-4:])[0]
+        if zlib.crc32(Path(debug.stream.name).read_bytes()) != expected:
+            raise ValueError('debuglink CRC does not match debug file')
+
+
+def line_information(elf):
+    lines, ranges, ids = [], [], {}
+    if not elf.has_dwarf_info():
+        return lines, ranges
+    dwarf = elf.get_dwarf_info()
+    for cu in dwarf.iter_CUs():
+        program = dwarf.line_program_for_CU(cu)
+        if program is None:
+            continue
+        top = cu.get_top_DIE()
+        comp = top.attributes.get('DW_AT_comp_dir')
+        comp = os.fsdecode(comp.value) if comp else ''
+        files, directories = program['file_entry'], program['include_directory']
+        previous = None
+        for entry in program.get_entries():
+            st = entry.state
+            if st is None:
+                continue
+            if previous is not None and st.address > previous.address and previous.line:
+                # pyelftools presents DWARF5 file indexes as zero-based, older
+                # DWARF line tables as one-based.
+                fi = previous.file if program['version'] >= 5 else previous.file - 1
+                if 0 <= fi < len(files):
+                    f = files[fi]
+                    di = f.dir_index
+                    directory = (directories[di] if program['version'] >= 5 and di < len(directories)
+                                 else directories[di - 1] if di and di <= len(directories) else b'')
+                    name = os.fsdecode(f.name)
+                    path = os.path.normpath(os.path.join(comp, os.fsdecode(directory), name))
+                    key = (path, previous.line)
+                    if key not in ids:
+                        ids[key] = len(lines)
+                        lines.append([path, previous.line])
+                    ranges.append([previous.address, st.address, ids[key]])
+            previous = None if st.end_sequence else st
+    return lines, sorted(ranges)
+
+
+def collect_functions(elf, funcs):
+    for sec in elf.iter_sections():
+        if sec['sh_type'] not in ('SHT_SYMTAB', 'SHT_DYNSYM'):
+            continue
+        for sym in sec.iter_symbols():
+            if sym['st_info']['type'] == 'STT_FUNC' and sym['st_size'] and sym['st_shndx'] != 'SHN_UNDEF':
+                key = (sym['st_value'], sym['st_value'] + sym['st_size'])
+                funcs.setdefault(key, set()).add(sym.name)
+
+
+def make_index(args):
+    target = Path(args.out)
+    target.mkdir(parents=True, exist_ok=False)
+    try:
+        with open(args.elf, 'rb') as source:
+            elf = ELFFile(source)
+            if (elf['e_machine'] != 'EM_RISCV' or elf.elfclass != 64 or
+                    not elf.little_endian or elf['e_type'] not in ('ET_EXEC', 'ET_DYN')):
+                raise ValueError('only little-endian RV64 ET_EXEC/ET_DYN ELF is supported')
+            segments = [[s['p_vaddr'], s['p_vaddr'] + s['p_filesz']]
+                        for s in elf.iter_segments() if s['p_type'] == 'PT_LOAD' and s['p_flags'] & 1]
+            sections = [[s['sh_addr'], s['sh_addr'] + s['sh_size']]
+                        for s in elf.iter_sections() if s['sh_flags'] & 4 and s['sh_type'] == 'SHT_PROGBITS']
+            if any(lo >= 1 << 63 or hi > 1 << 63 for lo, hi in sections):
+                raise ValueError('RV64 Linux main ELF must use lower-half user virtual addresses')
+            if not sections:
+                raise ValueError('ELF has no executable sections; cannot fix a trustworthy denominator')
+            funcs = {}
+            collect_functions(elf, funcs)
+            if args.debug_file:
+                with open(args.debug_file, 'rb') as debug_source:
+                    debug = ELFFile(debug_source)
+                    debug_file_matches(elf, debug)
+                    collect_functions(debug, funcs)
+                    lines, ranges = line_information(debug)
+            else:
+                lines, ranges = line_information(elf)
+            ident = build_id(elf)
+            elf_type, entry = elf['e_type'], elf['e_entry']
+        proc = subprocess.Popen([args.objdump, '-d', '-z', '-w', '-M', 'no-aliases,numeric', args.elf],
+                                stdout=subprocess.PIPE, text=True)
+        records, leaders, branches, unknown, indirect = [], set(), [], [], 0
+        for lo, hi in sections:
+            leaders.add(lo)
+        leaders.update(lo for lo, hi in funcs)
+        with open(target / 'disassembly.tsv', 'w') as disassembly:
+            for text in proc.stdout:
+                match = DISASM.match(text)
+                if not match:
+                    continue
+                addr, op = int(match[1], 16), int(match[2], 16)
+                size, asm = len(match[2]) // 2, match[3].strip()
+                if size not in (2, 4) or asm.startswith(('.', 'unimp')):
+                    unknown.append(addr)
+                    continue
+                records.append((addr, op, size))
+                disassembly.write(f'{addr:x}\t{asm}\n')
+                kind, dest = control(op, size, addr)
+                if kind != 'linear':
+                    leaders.add(addr + size)
+                    if dest is not None:
+                        leaders.add(dest)
+                    if kind == 'conditional':
+                        branches.append([addr, dest, addr + size])
+                    elif kind == 'indirect':
+                        indirect += 1
+        proc.stdout.close()
+        if proc.wait():
+            raise ValueError('objdump failed')
+        records.sort()
+        if not records or len({x[0] for x in records}) != len(records):
+            raise ValueError('empty or overlapping disassembly')
+        addresses = [x[0] for x in records]
+        blocks, start, last_end = [], None, None
+        for addr, op, size in records:
+            if start is not None and (addr in leaders or addr != last_end):
+                blocks.append([start, last_end])
+                start = None
+            if start is None:
+                start = addr
+            last_end = addr + size
+        if start is not None:
+            blocks.append([start, last_end])
+        functions = [[lo, hi, sorted(names)] for (lo, hi), names in sorted(funcs.items())
+                     if bisect.bisect_left(addresses, lo) < bisect.bisect_left(addresses, hi)]
+        # Only line-table intervals containing indexed code belong to the denominator.
+        ranges = [r for r in ranges if bisect.bisect_left(addresses, r[0]) < bisect.bisect_left(addresses, r[1])]
+        used_lines = sorted({r[2] for r in ranges})
+        remap = {old: new for new, old in enumerate(used_lines)}
+        lines = [lines[i] for i in used_lines]
+        ranges = [[lo, hi, remap[idx]] for lo, hi, idx in ranges]
+        blob = b''.join(RECORD.pack(addr, op, size) for addr, op, size in records)
+        (target / 'instructions.bin').write_bytes(blob)
+        metadata = dict(version=VERSION, elf_sha256=sha256(args.elf), build_id=ident,
+                        elf_type=elf_type, entry=entry, segments=segments,
+                        executable_sections=sections, instruction_count=len(records),
+                        binary_sha256=hashlib.sha256(blob).hexdigest(),
+                        functions=functions, blocks=blocks, branches=branches,
+                        lines=lines, line_ranges=ranges,
+                        analysis=dict(unrecognized_addresses=unknown,
+                                      indirect_transfers=indirect,
+                                      cfg='static recovered blocks; indirect destinations may be incomplete',
+                                      indexed_bytes=sum(x[2] for x in records),
+                                      executable_section_bytes=sum(hi - lo for lo, hi in sections)))
+        metadata['index_id'] = hashlib.sha256(canonical(metadata)).hexdigest()
+        (target / 'index.json').write_text(json.dumps(metadata, separators=(',', ':')))
+        ini = configparser.ConfigParser()
+        ini['index'] = dict(version=str(VERSION), elf_sha256=metadata['elf_sha256'],
+                            index_id=metadata['index_id'], binary_sha256=metadata['binary_sha256'],
+                            instruction_count=str(len(records)), elf_type=elf_type,
+                            single_exec_segment=str(len(segments) == 1).lower())
+        with open(target / 'runtime.ini', 'w') as stream:
+            ini.write(stream)
+        print(json.dumps({k: metadata[k] for k in ('index_id', 'instruction_count', 'analysis')}))
+    except BaseException:
+        # Keep failed builds reviewable without leaving a seemingly usable index.
+        (target / 'FAILED').write_text('index construction failed\n')
+        raise
+
+
+def load_index(path):
+    root = Path(path)
+    model = json.loads((root / 'index.json').read_text())
+    identity = model.pop('index_id')
+    if model['version'] != VERSION or hashlib.sha256(canonical(model)).hexdigest() != identity:
+        raise ValueError('invalid index identity/version')
+    model['index_id'] = identity
+    blob = (root / 'instructions.bin').read_bytes()
+    if hashlib.sha256(blob).hexdigest() != model['binary_sha256']:
+        raise ValueError('index binary hash mismatch')
+    records = list(RECORD.iter_unpack(blob))
+    if len(records) != model['instruction_count']:
+        raise ValueError('index instruction count mismatch')
+    return root, model, records
+
+
+def load_run(path, model):
+    path = Path(path)
+    if path.is_dir():
+        path = path / 'result.json'
+    run = json.loads(path.read_text())
+    if run['version'] != VERSION or run['index_id'] != model['index_id'] or run['elf_sha256'] != model['elf_sha256']:
+        raise ValueError('run ELF/index identity mismatch')
+    count = model['instruction_count']
+    hits = (path.parent / 'instructions.bits').read_bytes()
+    branches = (path.parent / 'branches.bits').read_bytes()
+    if len(hits) != (count + 7) // 8 or len(branches) != (count * 2 + 7) // 8:
+        raise ValueError('truncated coverage bitmaps')
+    for name, data in [('instructions', hits), ('branches', branches)]:
+        expected = run.get(name + '_sha256')
+        if not expected or hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError('coverage bitmap checksum mismatch')
+    return run, hits, branches
+
+
+def bit(data, i):
+    return bool(data[i >> 3] & (1 << (i & 7)))
+
+
+def metric(hit, total):
+    return dict(hit=hit, total=total, percent=round(100 * hit / total, 4) if total else None)
+
+
+def report(args):
+    root, model, records = load_index(args.index)
+    run, hits, directions = load_run(args.run, model)
+    if run['status'] != 'complete' and not args.allow_incomplete:
+        raise ValueError('run is not complete; use --allow-incomplete for a labelled partial report')
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=False)
+    addresses = [r[0] for r in records]
+    hit_addresses = [addr for i, (addr, op, size) in enumerate(records) if bit(hits, i)]
+    hit_set = set(hit_addresses)
+    def intersects(lo, hi):
+        return bisect.bisect_left(hit_addresses, lo) < bisect.bisect_left(hit_addresses, hi)
+    line_hits = {idx for lo, hi, idx in model['line_ranges'] if intersects(lo, hi)}
+    function_hits = [intersects(lo, hi) for lo, hi, names in model['functions']]
+    branch_hits = sum(int(bit(directions, bisect.bisect_left(addresses, pc) * 2 + direction))
+                      for pc, target, fall in model['branches'] for direction in (0, 1))
+    summary = dict(version=VERSION, index_id=model['index_id'], elf_sha256=model['elf_sha256'],
+                   collection_status=run['status'], target_wait_status=run.get('wait_status'),
+                   instructions=metric(len(hit_addresses), len(records)),
+                   functions=metric(sum(function_hits), len(function_hits)),
+                   basic_blocks=metric(sum(lo in hit_set for lo, hi in model['blocks']), len(model['blocks'])),
+                   conditional_branch_directions=metric(branch_hits, len(model['branches']) * 2),
+                   source_lines=metric(len(line_hits), len(model['lines'])), analysis=model['analysis'])
+    (out / 'summary.json').write_text(json.dumps(summary, indent=2))
+    mappings = []
+    for mapping in args.source_map:
+        old, new = mapping.split('=', 1)
+        mappings.append((old, new))
+    by_file = {}
+    for i, (file, line) in enumerate(model['lines']):
+        by_file.setdefault(file, {})[line] = by_file.setdefault(file, {}).get(line, False) or i in line_hits
+    functions_by_file = {}
+    range_starts = [r[0] for r in model['line_ranges']]
+    for covered, (lo, hi, names) in zip(function_hits, model['functions']):
+        cursor = max(0, bisect.bisect_right(range_starts, lo) - 1)
+        while cursor < len(model['line_ranges']):
+            a, b, idx = model['line_ranges'][cursor]
+            if a >= hi:
+                break
+            if b > lo:
+                file, start_line = model['lines'][idx]
+                name = names[0].replace('\n', '_').replace(',', '_')
+                functions_by_file.setdefault(file, []).append((start_line, name, covered))
+                break
+            cursor += 1
+    page = ['<!doctype html><meta charset="utf-8"><title>Application coverage</title>',
+            '<style>body{font:15px monospace;max-width:1200px;margin:2em auto}.hit{background:#d9f7d9}.miss{background:#ffd9d9}pre{margin:0}</style>',
+            '<h1>Application coverage</h1>', '<pre>' + html.escape(json.dumps(summary, indent=2)) + '</pre>',
+            '<p>Instruction arrival coverage; binary branch directions; statically recovered blocks. '
+            'Source lines describe optimized emitted code, not every source statement. '
+            'Library code statically linked into the main ELF is included.</p>',
+            '<p><a href="disassembly.html">Instruction coverage</a></p><h2>Source files</h2>']
+    with open(out / 'coverage.info', 'w') as lcov:
+        for n, (file, line_data) in enumerate(sorted(by_file.items())):
+            actual = file
+            for old, new in mappings:
+                if actual == old or actual.startswith(old.rstrip(os.sep) + os.sep):
+                    actual = new + actual[len(old):]
+                    break
+            file_name = f'source-{n}.html'
+            page.append(f'<p><a href="{file_name}">{html.escape(file)}</a> '
+                        f'{sum(line_data.values())}/{len(line_data)}</p>')
+            lcov.write(f'TN:appcov\nSF:{actual}\n')
+            mapped_functions = functions_by_file.get(file, [])
+            for start_line, name, covered in mapped_functions:
+                lcov.write(f'FN:{start_line},{name}\nFNDA:{int(covered)},{name}\n')
+            lcov.write(f'FNF:{len(mapped_functions)}\nFNH:{sum(x[2] for x in mapped_functions)}\n')
+            for line, covered in sorted(line_data.items()):
+                lcov.write(f'DA:{line},{int(covered)}\n')
+            lcov.write(f'LF:{len(line_data)}\nLH:{sum(line_data.values())}\nend_of_record\n')
+            try:
+                text = Path(actual).read_text(errors='replace').splitlines()
+            except OSError:
+                text = ['[source file unavailable; use --source-map OLD=NEW]']
+            with open(out / file_name, 'w') as stream:
+                stream.write('<!doctype html><meta charset="utf-8"><style>.hit{background:#d9f7d9}.miss{background:#ffd9d9}pre{margin:0}</style>')
+                stream.write('<h1>' + html.escape(file) + '</h1>')
+                for line, value in enumerate(text, 1):
+                    css = 'hit' if line_data.get(line) else 'miss' if line in line_data else ''
+                    stream.write(f'<pre class="{css}">{line:6} {html.escape(value)}</pre>\n')
+    page.append('<h2>Functions (binary ranges, aliases combined)</h2><pre>')
+    for covered, (lo, hi, names) in zip(function_hits, model['functions']):
+        page.append(html.escape(f'{"HIT " if covered else "MISS"} 0x{lo:x} {", ".join(names)}'))
+    page.append('</pre>')
+    (out / 'index.html').write_text('\n'.join(page))
+    with open(out / 'disassembly.html', 'w') as stream:
+        stream.write('<!doctype html><meta charset="utf-8"><style>.hit{background:#d9f7d9}.miss{background:#ffd9d9}pre{margin:0}</style>')
+        for line in (root / 'disassembly.tsv').open():
+            addr = int(line.split('\t', 1)[0], 16)
+            stream.write(f'<pre class="{"hit" if addr in hit_set else "miss"}">{html.escape(line.rstrip())}</pre>\n')
+    print(json.dumps(summary, indent=2))
+
+
+def merge(args):
+    root, model, records = load_index(args.index)
+    runs = [load_run(path, model) for path in args.runs]
+    if any(r['status'] != 'complete' for r, h, b in runs):
+        raise ValueError('cannot merge incomplete runs')
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=False)
+    merged = []
+    for part, name in [(1, 'instructions'), (2, 'branches')]:
+        value = bytearray(runs[0][part])
+        for r in runs[1:]:
+            for i, b in enumerate(r[part]):
+                value[i] |= b
+        (out / (name + '.bits')).write_bytes(value)
+        merged.append(hashlib.sha256(value).hexdigest())
+    run = dict(version=VERSION, index_id=model['index_id'], elf_sha256=model['elf_sha256'],
+               status='complete', run_id=out.name, kind='union', members=[r['run_id'] for r, h, b in runs],
+               instructions_sha256=merged[0], branches_sha256=merged[1])
+    (out / 'result.json').write_text(json.dumps(run, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command', required=True)
+    p = sub.add_parser('index')
+    p.add_argument('--elf', required=True)
+    p.add_argument('--debug-file')
+    p.add_argument('--objdump', default='riscv64-linux-gnu-objdump')
+    p.add_argument('--out', required=True)
+    p.set_defaults(func=make_index)
+    p = sub.add_parser('report')
+    p.add_argument('--index', required=True)
+    p.add_argument('--run', required=True)
+    p.add_argument('--out', required=True)
+    p.add_argument('--source-map', action='append', default=[])
+    p.add_argument('--allow-incomplete', action='store_true')
+    p.set_defaults(func=report)
+    p = sub.add_parser('merge')
+    p.add_argument('--index', required=True)
+    p.add_argument('--runs', nargs='+', required=True)
+    p.add_argument('--out', required=True)
+    p.set_defaults(func=merge)
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except (ValueError, OSError, KeyError) as exc:
+        parser.exit(2, f'appcov: {exc}\n')
+
+if __name__ == '__main__':
+    main()
