@@ -13,6 +13,8 @@ import tarfile
 import unittest
 from unittest.mock import patch
 
+from test_appcov_ci import AppcovTests
+
 import assets
 import checks
 import did_mapper
@@ -631,7 +633,7 @@ class SelectionTests(unittest.TestCase):
             diff.assert_called_once_with("base", "head")
             self.assertEqual(result["selected"], ["qtest-pcie", "kmh-linux-1", "kmh-linux-16",
                                                    "kmh-iommu-linux", "kmh-iommu-linux-dual-root"] +
-                             [c["id"] for c in catalog() if c["group"] in ("libqemu", "virtio-video") and c["tier"] == "mr"])
+                             [c["id"] for c in catalog() if c["group"] in ("libqemu", "virtio-video", "appcov") and c["tier"] == "mr"])
 
     def test_schedule_ignores_path_filter(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CI_PIPELINE_SOURCE": "schedule"}, clear=True):

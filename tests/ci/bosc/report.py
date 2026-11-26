@@ -26,6 +26,9 @@ def aggregate(work, group=None):
             if result["status"] not in ("PASS", "FAIL"):
                 raise ValueError("invalid case status")
             if result["status"] == "PASS":
+                if case["kind"] == "appcov":
+                    from appcov_checks import evidence_assertions
+                    evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
                 if case["kind"] == "virtio-video":
                     from video_checks import evidence_assertions
                     evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))

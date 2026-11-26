@@ -45,6 +45,8 @@ def case_targets(case):
     if case["kind"].startswith("libqemu"):
         return ["libqemu-system-riscv64.so", "libqemu/" + case["binary"]]
     targets = ["qemu-system-riscv64"]
+    if case["kind"] == "appcov":
+        targets.append("contrib/plugins/libappcov.so")
     if case["kind"] == "qtest":
         targets.append("tests/qtest/" + case["binary"])
     return targets
@@ -63,13 +65,23 @@ def doctor(work, cases):
         required += ["riscv64-linux-gnu-gcc", "riscv64-linux-gnu-objcopy", "zstd"]
     if any(c.get("scenario") in ("linux-v2", "linux-litmus", "linux-ext4", "h-stream") for c in cases):
         required += ["debugfs", "mke2fs", "cp", "e2fsck", "riscv64-linux-gnu-ld"]
+    appcov = any(c["kind"] == "appcov" for c in cases)
+    if appcov:
+        required += ["riscv64-linux-gnu-objdump"]
     tools = {tool: shutil.which(tool) for tool in required}
     errors = [f"missing tool: {key}" for key, value in tools.items() if not value]
     if sys.version_info < (3, 10):
         errors.append("Python >= 3.10 is required")
+    versions = {"python": sys.version, "platform": platform.platform()}
+    if appcov:
+        if sys.version_info < (3, 11):
+            errors.append("appcov requires Python >= 3.11")
+        try:
+            versions["pyelftools"] = importlib.metadata.version("pyelftools")
+        except importlib.metadata.PackageNotFoundError:
+            errors.append("missing pyelftools (install tests/ci/bosc/requirements.txt)")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         errors.append("first-phase host profile requires Linux x86_64")
-    versions = {"python": sys.version, "platform": platform.platform()}
     try:
         versions["PyYAML"] = importlib.metadata.version("PyYAML")
     except importlib.metadata.PackageNotFoundError:
@@ -131,6 +143,8 @@ def build_profile(work, cases, jobs, profile):
                "system": [*CONFIGURE, "--disable-libqemu"]}[profile]
     if any(c["kind"] in ("checkpoint", "kmh-checkpoint") for c in cases):
         options = [o for o in options if o != "--enable-zstd"] + ["--enable-zstd"]
+    if any(c["kind"] == "appcov" for c in cases):
+        options = [*options, "--enable-plugins"]
     prefix = "" if profile == "system" else profile + "-"
     run_logged([SOURCE / "configure", *options], work / (prefix + "configure.log"),
                cwd=build_dir, env=env, timeout=600)
@@ -186,6 +200,9 @@ def verify_bundle(work, case):
             manifest.get("profile") != "kmh-checkpoint"
             or not {"--enable-my-virtio", "--enable-zstd"}.issubset(manifest.get("configure", []))):
         raise ValueError("Kunminghu checkpoint requires my-virtio and Zstd build")
+    if case["kind"] == "appcov" and (manifest.get("profile") != "system"
+            or "--enable-plugins" not in manifest.get("configure", [])):
+        raise ValueError("appcov requires a plugin-enabled system build")
     current = source_identity()
     for key in ("revision", "tracked_diff_sha256", "untracked_sources"):
         if manifest["source"][key] != current[key]:

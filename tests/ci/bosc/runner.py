@@ -370,6 +370,9 @@ def run_vm(binary, args, directory, timeout, kind, case):
 
 
 def execute(work, case, paths, directory):
+    if case["kind"] == "appcov":
+        from appcov_runner import execute as execute_appcov
+        return execute_appcov(work, case, paths, directory)
     if case["kind"] == "kmh-checkpoint":
         from kmh_checkpoint_runner import execute as execute_kmh_checkpoint
         return execute_kmh_checkpoint(work, case, paths, directory)

@@ -790,3 +790,25 @@ PPM、自由运行传感器丢帧、视频 IOMMU/packed attachment 和完整 v10
 
 V=1 CPU 和双核 KVM/单 vCPU STREAM 的停止点、输入锁定及同一运行恢复条件见
 [KMH-CHECKPOINT.md](KMH-CHECKPOINT.md#virtualized-cpu-and-h--stream-acceptance)。
+
+## 应用覆盖率：kmh-appcov-five-stage
+
+`appcov` 组的 MR case，单 vCPU system TCG 五段式运行。当前源码构建插件和
+分析器，固定 guest 启动器与 10 指令汇编 ELF 来自 JF；核对两条路径、重复运行
+及并集的精确指令/函数/基本块/分支方向/源码行覆盖。这不是 QEMU 自身的源码
+覆盖率测量。
+
+两条路径分别命中 6/10、7/10 条指令，重复左侧仍为 6/10；并集要求指令和源码行
+8/10、函数 1/2、基本块 4/5、条件分支方向 2/2。还须检查实际 UART 完成标记、
+采集 complete/bound、目标退出 0、精确位图及 HTML/LCOV 输出。完整断言在
+`appcov_checks.py`；固定输入来源见 [ASSETS.md](ASSETS.md#appcov-五段式输入2026-11-26)。
+
+从 QEMU 根目录运行：
+
+```sh
+python3 tests/ci/bosc/ci.py all --case kmh-appcov-five-stage --jobs 8
+```
+
+GitLab job `bosc:appcov` 使用 system bundle；选中此 case 时构建显式启用 plugins
+并打包当前 `libappcov.so`。结果和 `replay-command.txt` 位于
+`results/kmh-appcov-five-stage/`。重放时为插件改用新的 `out-dir`，避免覆盖旧结果。

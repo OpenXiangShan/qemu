@@ -222,11 +222,16 @@ bosc:virtio-video:
   variables:
     BOSC_CI_GROUP: virtio-video
 
+bosc:appcov:
+  extends: .bosc:test
+  variables:
+    BOSC_CI_GROUP: appcov
+
 bosc:report:
   stage: report
   timeout: 10m
   when: always
-  dependencies: ["bosc:check", "bosc:build", "bosc:build-libqemu", "bosc:build-video", "bosc:qtest", "bosc:kmh-linux", "bosc:ddr", "bosc:mcu", "bosc:itgen", "bosc:iommu", "bosc:did-mapper", "bosc:libqemu", "bosc:virtio-video"]
+  dependencies: ["bosc:check", "bosc:build", "bosc:build-libqemu", "bosc:build-video", "bosc:qtest", "bosc:kmh-linux", "bosc:ddr", "bosc:mcu", "bosc:itgen", "bosc:iommu", "bosc:did-mapper", "bosc:libqemu", "bosc:virtio-video", "bosc:appcov"]
   script:
     - python3 tests/ci/bosc/ci.py report --work-dir "$BOSC_CI_WORK"
   artifacts:

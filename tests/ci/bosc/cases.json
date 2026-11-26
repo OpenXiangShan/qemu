@@ -1183,6 +1183,22 @@
         "kmh_h_stream_kernel",
         "kmh_h_stream_workload"
       ]
+    },
+    {
+      "id": "kmh-appcov-five-stage",
+      "kind": "appcov",
+      "group": "appcov",
+      "owner": "kmh",
+      "tier": "mr",
+      "cpus": 1,
+      "timeout": 300,
+      "assets": [
+        "fw_jump",
+        "kmh_h_stream_kernel",
+        "rootfs",
+        "appcov_workload",
+        "appcov_elf"
+      ]
     }
   ]
 }

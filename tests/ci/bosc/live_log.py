@@ -12,7 +12,7 @@ LIVE_LOGS = (*UART_LOGS, "qemu.log", "qtest.log", "exit-0.log", "exit-7.log",
              "vda-fsck.log", "nvme0n1-fsck.log", "video-qom.log",
              "video-run/uart.log", "video-run/qemu.log", "video-run/socket-fixture.log")
 DIAGNOSTIC_LOGS = (*LIVE_LOGS, "exception.log", "worker.log",
-                   "dumpdtb.log", "fdtput.log")
+                   "dumpdtb.log", "fdtput.log", "plugin.log", "index.log", "merge.log")
 READ_CHUNK = 64 * 1024
 LINE_CHARS = 2048
 TAIL_BYTES = 16 * 1024

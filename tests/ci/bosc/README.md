@@ -27,6 +27,9 @@ checkout 必须匹配锁定 revision 且无 tracked 修改，不会 reset 或覆
 `--assets-dir` 只指定运行镜像，不自动提供构建依赖。
 
 Python 运行器及 QEMU QMP 模块使用标准库，离线 YAML 静态检查另需 PyYAML。
+应用覆盖率 CI 还需 Python >= 3.11、pyelftools 和 RISC-V GNU objdump；
+用例及运行入口见 [TEST-CASES.md](TEST-CASES.md#应用覆盖率kmh-appcov-five-stage)，
+固定软件输入见 [ASSETS.md](ASSETS.md#appcov-五段式输入2026-11-26)。
 如服务器没有该依赖，在自己的工作目录准备 venv，不修改全局 Python：
 
 ```sh

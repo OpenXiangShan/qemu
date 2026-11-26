@@ -315,6 +315,28 @@
         "h-stream-trigger.info": "a620cdd7d9342c9735707fffdcf8673e076c87e0baba90ea3f3bfd115e814116",
         "h-stream-guest-init.sh": "a210df45b32cfff9c6afebc652ec5d78179f99b76556e59462800b03d2d34061"
       }
+    },
+    "appcov_workload": {
+      "path": "qemu-ci/appcov/20261126/022e8e1e9f70/workload.ext4",
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/appcov/20261126/022e8e1e9f70/workload.ext4",
+      "size": 69664768,
+      "sha256": "022e8e1e9f704d99e44a669b687652f99334e7c3343ea8146686485773fc04ce",
+      "source": "Hand-counted GPL RV64 fixture plus workload-builder coverage-run; see TEST-CASES.md",
+      "workload_builder_commit": "74fdf80fb3f2c0338d348a599df312d7d1080dda",
+      "license": "GPL-2.0-or-later",
+      "publication": "metadata-verified-20261126",
+      "publication_note": "Immutable appcov 20261126 inputs uploaded and size/SHA256 verified with existing user JF authentication; firmware/kernel/rootfs reused. See TEST-CASES.md and ASSETS.md for acceptance and GitLab boundary."
+    },
+    "appcov_elf": {
+      "path": "qemu-ci/appcov/20261126/022e8e1e9f70/fixture",
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/appcov/20261126/022e8e1e9f70/fixture",
+      "size": 2472,
+      "sha256": "e6fd5a30217f39678d7e61cd27666be4a1090f7c6975fe691ba8030af04f669b",
+      "source": "Hand-counted GPL RV64 fixture plus workload-builder coverage-run; see TEST-CASES.md",
+      "workload_builder_commit": "74fdf80fb3f2c0338d348a599df312d7d1080dda",
+      "license": "GPL-2.0-or-later",
+      "publication": "metadata-verified-20261126",
+      "publication_note": "Immutable appcov 20261126 inputs uploaded and size/SHA256 verified with existing user JF authentication; firmware/kernel/rootfs reused. See TEST-CASES.md and ASSETS.md for acceptance and GitLab boundary."
     }
   }
 }

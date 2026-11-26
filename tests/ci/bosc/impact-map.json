@@ -12,6 +12,18 @@
   "rules": [
     {
       "patterns": [
+        "contrib/plugins/appcov.c",
+        "contrib/appcov/*",
+        "tests/ci/bosc/appcov/*",
+        "tests/ci/bosc/appcov_*.py"
+      ],
+      "owners": [
+        "kmh"
+      ],
+      "reason": "RV64 main-ELF application coverage plugin and analysis"
+    },
+    {
+      "patterns": [
         "tests/ci/bosc/kmh-checkpoint/*",
         "tests/ci/bosc/kmh_checkpoint*.py",
         "hw/riscv/xiangshan_kmh_checkpoint*",

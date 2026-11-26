@@ -36,6 +36,12 @@ def validate_cases(cases, assets):
             raise ValueError(f"invalid case tier: {case['id']}")
         if not set(case["assets"]).issubset(assets):
             raise ValueError(f"unknown asset in {case['id']}")
+        if case["kind"] == "appcov":
+            from appcov_checks import ASSETS
+            if (case["group"] != "appcov" or case["owner"] != "kmh"
+                    or case["tier"] != "mr" or case.get("cpus") != 1
+                    or case["timeout"] < 300 or set(case["assets"]) != ASSETS):
+                raise ValueError("invalid appcov topology/assets: " + case["id"])
         if case["kind"] == "virtio-video":
             from video_checks import CHECKS, SOCKET_MODES
             scenario = case.get("scenario")
@@ -184,6 +190,9 @@ def main():
     if (config["bosc:virtio-video"]["dependencies"] != ["bosc:check", "bosc:build-video"]
             or not {"bosc:build-video", "bosc:virtio-video"}.issubset(config["bosc:report"]["dependencies"])):
         raise ValueError("video jobs/report must consume the separate video build and results")
+    if (config["bosc:appcov"]["extends"] != ".bosc:test"
+            or "bosc:appcov" not in config["bosc:report"]["dependencies"]):
+        raise ValueError("appcov must consume the system build and feed the final report")
     checkpoint = config["bosc:checkpoint"]
     if (checkpoint.get("when") != "manual" or checkpoint.get("dependencies") != []
             or checkpoint.get("needs") != []

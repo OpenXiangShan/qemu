@@ -282,3 +282,21 @@ JF 版本目录中的锁文件、manifest、SHA256SUMS 和验证索引保存发�
 下载使用现有用户 JF 认证；GitLab 专用只读 token、线上 pipeline 和 PLDM
 硬件验收需要分别核验。旧 pipeline 重试仍使用旧锁文件，须使用包含本次
 发布更新的新提交。
+
+## appcov 五段式输入（2026-11-26）
+
+`kmh-appcov-five-stage` 复用现有 `fw_jump`、`kmh_h_stream_kernel`、`rootfs`，
+三项远端 metadata 与原锁一致；不重复上传。新增 `appcov_workload` 和
+`appcov_elf` 发布在
+`hejian-workspace/guoyaxing/qemu-ci/appcov/20261126/022e8e1e9f70/`，
+同目录保留 source archive、provenance、manifest 和 SHA256SUMS。发布前后逐项
+核对 size/SHA256，不覆盖不同内容；文件身份由 `images.lock.json` 锁定，
+guest 启动器来自 workload-builder `74fdf80fb3f2c0338d348a599df312d7d1080dda`。
+只使用自由测试程序，不包含 SPEC。验收口径见
+[TEST-CASES.md](TEST-CASES.md#应用覆盖率kmh-appcov-five-stage)。
+
+本地证据：workspace `build/appcov/ci-20261126/` 中 `published.json` 为远端
+metadata，`boot-check/checks.json` 为基础镜像兼容性及手工预期核对；
+`ci/asset-evidence/appcov.json` 与 `ci/reports/` 为正式 CI 下载和当前源码实跑。
+现有用户 JF 认证用于此次下载/发布；GitLab 专用 token 与线上 pipeline 未由这些
+本地证据证明。
