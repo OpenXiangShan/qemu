@@ -63,6 +63,16 @@
 #define KMH_MTIME_ADDR             UINT64_C(0x3800bff8)
 #define APLIC_STATE_PENDING        (1U << 0)
 #define IMSIC_STATE_PENDING        (1U << 0)
+#define KMH_CPT_QUERY_STATUS_COOKIE UINT64_C(0x585343505451)
+#define KMH_CPT_MARKER_STATUS_COOKIE UINT64_C(0x585343505453)
+#define KMH_CPT_MARKER_STATUS_ABI   1U
+#define KMH_CPT_QUERY_STATUS_ABI    2U
+
+enum {
+    KMH_CPT_COMMITTED = 1,
+    KMH_CPT_BUSY = 2,
+    KMH_CPT_FAILED = 3,
+};
 
 #ifndef QEMU_ALIGN_PTR_UP
 #define QEMU_ALIGN_PTR_UP(p, a) ((typeof(p))QEMU_ALIGN_UP((uintptr_t)(p), (a)))
@@ -82,6 +92,8 @@ typedef struct KmhCheckpointState {
     unsigned save_result;
     uint64_t save_sequence;
     bool save_busy;
+    RISCVCPU *marker_status_cpu;
+    uint64_t marker_status_hart;
     int require_virt_hart;
     uint32_t native_pending_mask;
     RISCVCPU *cpu;
@@ -99,6 +111,22 @@ typedef struct KmhCheckpointState {
 } KmhCheckpointState;
 
 static KmhCheckpointState kmh_cpt;
+
+static void kmh_marker_reply(unsigned result, uint64_t sequence)
+{
+    RISCVCPU *cpu = kmh_cpt.marker_status_cpu;
+    uint64_t hart = kmh_cpt.marker_status_hart;
+
+    if (!cpu) {
+        return;
+    }
+    /* Reply on the triggering hart, even if another hart is selected for V=1. */
+    cpu->env.gpr[12] = result;
+    cpu->env.gpr[13] = sequence;
+    cpu->env.gpr[14] = hart < kmh_cpt.active_hart_count ?
+        RISCV_CPU(cpu_by_arch_id(hart))->env.profiling_insns : 0;
+    cpu->env.gpr[15] = KMH_CPT_MARKER_STATUS_ABI;
+}
 
 static uint32_t get_le32(const uint8_t *p)
 {
@@ -806,6 +834,8 @@ bool xiangshan_kmh_checkpoint_save(XiangshanKmhState *s, const char *path,
                                    Error **errp)
 {
     bool ok;
+    kmh_cpt.save_result = KMH_CPT_FAILED;
+    kmh_cpt.save_busy = false;
     if (kvm_enabled() || !path || !*path) {
         error_setg(errp, "portable checkpoint requires TCG and a path");
         return false;
@@ -823,8 +853,11 @@ bool xiangshan_kmh_checkpoint_save(XiangshanKmhState *s, const char *path,
         return false;
     }
     kmh_cpt.saving = true;
-    kmh_cpt.save_busy = false;
-    if (kmh_cpt.require_virt_hart == -2) {
+    if (kmh_cpt.marker_status_cpu &&
+        kmh_cpt.marker_status_hart >= kmh_cpt.active_hart_count) {
+        error_setg(errp, "invalid marker status hart");
+        ok = false;
+    } else if (kmh_cpt.require_virt_hart == -2) {
         error_setg(errp, "invalid requested V=1 hart");
         ok = false;
     } else if (kmh_cpt.require_virt_hart >= 0 &&
@@ -833,15 +866,20 @@ bool xiangshan_kmh_checkpoint_save(XiangshanKmhState *s, const char *path,
         error_setg(errp, "checkpoint busy: requested hart is outside V=1");
         ok = false;
     } else {
-        ok = kmh_quiesce(s, errp) && kmh_cpu_save(s, errp) &&
-             kmh_prepare_directory(s, errp);
+        ok = kmh_quiesce(s, errp);
+        if (ok) {
+            /* Native replay must see success without executing a guest query. */
+            kmh_marker_reply(KMH_CPT_COMMITTED, kmh_cpt.save_sequence + 1);
+            ok = kmh_cpu_save(s, errp) && kmh_prepare_directory(s, errp);
+        }
     }
     kmh_cpt.require_virt_hart = -1;
     if (ok) {
         ok = s->checkpoint_series ? kmh_series_save(s, errp) :
              kmh_zstd_save(s, path, errp);
     }
-    kmh_cpt.save_result = ok ? 1 : (kmh_cpt.save_busy ? 2 : 3);
+    kmh_cpt.save_result = ok ? KMH_CPT_COMMITTED :
+                         (kmh_cpt.save_busy ? KMH_CPT_BUSY : KMH_CPT_FAILED);
     if (ok) {
         kmh_cpt.save_sequence++;
     }
@@ -921,6 +959,9 @@ static void kmh_save_bh(void *opaque)
     kmh_cpt.save_bh_scheduled = false;
     kmh_cpt.save_pending = false;
     ok = xiangshan_kmh_checkpoint_save(s, path, &err);
+    /* Override provisional success on every failure before the guest resumes. */
+    kmh_marker_reply(kmh_cpt.save_result, kmh_cpt.save_sequence);
+    kmh_cpt.marker_status_cpu = NULL;
     if (!ok) error_report_err(err);
     if (ok && s->checkpoint_exit) qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
     else vm_start();
@@ -956,7 +997,16 @@ void xiangshan_kmh_checkpoint_machine_done(Notifier *notifier, void *data)
 bool xiangshan_kmh_checkpoint_marker(CPURISCVState *env)
 {
     XiangshanKmhState *s = kmh_cpt.machine;
-    if (!s || !s->checkpoint_marker || !s->checkpoint_path || kmh_cpt.saving) return false;
+    bool status = env->gpr[16] == KMH_CPT_MARKER_STATUS_COOKIE;
+
+    BQL_LOCK_GUARD();
+    if (!s || !s->checkpoint_marker || !s->checkpoint_path ||
+        kmh_cpt.saving || kmh_cpt.save_pending ||
+        (status && env->gpr[17] != KMH_CPT_MARKER_STATUS_ABI)) {
+        return false;
+    }
+    kmh_cpt.marker_status_cpu = status ? RISCV_CPU(env_cpu(env)) : NULL;
+    kmh_cpt.marker_status_hart = env->gpr[11];
     kmh_cpt.trigger_hartid = env->mhartid;
     kmh_cpt.require_virt_hart = -1;
     if (env->gpr[10] == UINT64_C(0x5853435054)) {
@@ -965,6 +1015,7 @@ bool xiangshan_kmh_checkpoint_marker(CPURISCVState *env)
     }
     env->pc += 4;
     if (!kmh_schedule_save(s, s->checkpoint_path)) {
+        kmh_cpt.marker_status_cpu = NULL;
         env->pc -= 4;
         return false;
     }

@@ -270,7 +270,10 @@ static bool kmh_guest_control(RISCVCPU *cpu, uint32_t insn)
     env->gpr[12] = mode;
     env->gpr[13] = kmh_cpt.save_result;
     env->gpr[14] = kmh_cpt.save_sequence;
-    env->gpr[15] = 1;
+    /* Legacy callers keep ABI 1; ABI 2 acknowledges marker-status support. */
+    env->gpr[15] = env->gpr[16] == KMH_CPT_QUERY_STATUS_COOKIE &&
+                   env->gpr[17] == KMH_CPT_MARKER_STATUS_ABI ?
+                   KMH_CPT_QUERY_STATUS_ABI : 1;
     env->pc += 4;
     return true;
 }
