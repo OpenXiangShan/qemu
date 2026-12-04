@@ -717,6 +717,7 @@ static void xiangshan_kmh_soc_realize(DeviceState *dev, Error **errp)
             s->my_virtio_console_backend,
             s->my_virtio_console_input_path,
             s->my_virtio_console_output_path,
+            s->my_virtio_console_telnet,
             s->my_virtio_packed, &dma);
     }
 
@@ -1780,6 +1781,7 @@ static void xiangshan_kmh_machine_init(MachineState *machine)
     s->soc.my_virtio_console_backend = s->my_virtio_console_backend;
     s->soc.my_virtio_console_input_path = s->my_virtio_console_input_path;
     s->soc.my_virtio_console_output_path = s->my_virtio_console_output_path;
+    s->soc.my_virtio_console_telnet = s->my_virtio_console_telnet;
     s->soc.my_virtio_keyboard_backend = s->my_virtio_keyboard_backend;
     s->soc.my_virtio_keyboard_evdev_path = s->my_virtio_keyboard_evdev_path;
     s->soc.my_virtio_mouse_backend = s->my_virtio_mouse_backend;
@@ -2416,6 +2418,24 @@ static void xiangshan_kmh_set_my_virtio_console_backend(Object *obj,
                                             "external");
 }
 
+static char *xiangshan_kmh_get_my_virtio_console_telnet(Object *obj,
+                                                       Error **errp)
+{
+    XiangshanKmhState *s = XIANGSHAN_KMH_MACHINE(obj);
+
+    return g_strdup(s->my_virtio_console_telnet ?: "");
+}
+
+static void xiangshan_kmh_set_my_virtio_console_telnet(Object *obj,
+                                                      const char *value,
+                                                      Error **errp)
+{
+    XiangshanKmhState *s = XIANGSHAN_KMH_MACHINE(obj);
+
+    g_free(s->my_virtio_console_telnet);
+    s->my_virtio_console_telnet = g_strdup(value);
+}
+
 static char *xiangshan_kmh_get_my_virtio_console_input_path(Object *obj,
                                                             Error **errp)
 {
@@ -2843,7 +2863,13 @@ static void xiangshan_kmh_machine_class_init(ObjectClass *klass, const void *dat
                                   xiangshan_kmh_get_my_virtio_console_backend,
                                   xiangshan_kmh_set_my_virtio_console_backend);
     object_class_property_set_description(klass, "my-virtio-console-backend",
-                                          "Backend for my-virtio console: external, stdio, fd, or pty");
+                                          "Console backend: external, fd, none, or a + separated list of pty, telnet, stdio");
+
+    object_class_property_add_str(klass, "my-virtio-console-telnet",
+                                  xiangshan_kmh_get_my_virtio_console_telnet,
+                                  xiangshan_kmh_set_my_virtio_console_telnet);
+    object_class_property_set_description(klass, "my-virtio-console-telnet",
+                                          "Telnet listener IPv4 address and port");
 
     object_class_property_add_str(klass, "my-virtio-console-input",
                                   xiangshan_kmh_get_my_virtio_console_input_path,

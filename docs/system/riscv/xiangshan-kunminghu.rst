@@ -202,6 +202,27 @@ Machine options
    my-virtio net 的 libslirp DNS IPv4 地址，默认使用 backend 默认值
    ``10.0.2.3``。
 
+``my-virtio-console-backend=pty+telnet+stdio`` 会将 guest 的同一份输出发送到
+所有选中的端点，并将各端点的输入合并为一条送入 guest 的字节流。支持选择
+任意子集；``none`` 禁用所有宿主端点。默认的 ``external`` 保留原有的第三路
+``-serial`` chardev，``fd`` 保留显式指定输入和输出路径的配置方式。
+不同端点的输入可能交错，但每个输入源内部的字节顺序保持不变。后端自身不回显输入。
+
+``my-virtio-console-telnet=127.0.0.1:0`` 指定 IPv4 监听地址。端口号为 0 时，
+系统会分配一个空闲端口。QEMU 启动时会报告 PTY 从端路径和实际的 Telnet
+监听地址。Telnet 会协商二进制模式，并对 IAC 字节进行转义。每个端点都有独立且
+有容量上限的输出队列，慢端点的队列溢出后，该端点会被禁用。Telnet 客户端重连后
+可以接收后续的 guest 输出。libvirtio 使用 stdio 时，请使用 ``-serial null``；
+同一进程内只能有一个 console 占用 stdio。
+
+在已验证的 Linux 配置中启用 SBI 和 VirtIO console 驱动后，需要将 DTB 的
+``/chosen/stdout-path`` 指向实际生成的 VirtIO console 节点。使用
+``my-virtio-devices=console`` 时，该节点为 ``/soc/virtio0@310a0000``。
+启动参数 ``console=hvc1 earlycon=sbi rdinit=/bin/sh`` 会启动临时交互式 shell。
+此配置中，``hvc0`` 对应 SBI，本地固件不支持其输入；``hvc1`` 使用 Linux VirtIO
+RX/TX 队列。在恢复处于暂停状态的虚拟机之前连接 PTY 和 Telnet，可以让所有端点
+捕获完整的启动输出。从任意端点输入命令，其执行输出都会发送到所有已连接的端点。
+
 ``my-virtio-console=on|off``
    是否创建基于 libMyVirtio 的 virtio-mmio console 设备，默认 ``off``。
    其节点、地址和 IRQ 由 ``my-virtio-devices`` 中的 slot 决定，生成 DTB 时

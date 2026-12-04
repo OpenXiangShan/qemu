@@ -196,6 +196,7 @@ if get_option('my_virtio').enabled()
       'OUTPUT_DIR=' + my_virtio_lib_output_dir,
       'CC=' + ' '.join(meson.get_compiler('c').cmd_array()),
       'BACKEND_NET=y',
+      'BACKEND_CONSOLE=y',
       'BACKEND_VIDEO=y',
       'PIC=' + (enable_libqemu ? 'y' : 'n'),
       'all',

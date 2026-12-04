@@ -35,7 +35,8 @@ void my_virtio_net_create(hwaddr start, hwaddr size, qemu_irq irq,
                           bool packed, const MyVirtioDmaConfig *dma);
 void my_virtio_console_create(hwaddr start, hwaddr size, qemu_irq irq,
                               const char *backend, const char *input_path,
-                              const char *output_path, bool packed,
+                              const char *output_path,
+                              const char *telnet_listen, bool packed,
                               const MyVirtioDmaConfig *dma);
 void *my_virtio_gpu_create(hwaddr start, hwaddr size, qemu_irq irq,
                            const char *vnc_listen, bool packed,

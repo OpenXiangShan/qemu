@@ -31,10 +31,17 @@ struct MyVirtioStateConsole {
     virtio_handle_t handle;
     virtio_backend_handle_t backend;
     QEMUBH *rx_bh;
+    Notifier exit_notifier;
+    bool exit_registered;
 
     char *backend_name;
     char *input_path;
     char *output_path;
+    char *telnet_listen;
+    uint8_t rx_pending[4096];
+    size_t rx_offset;
+    size_t rx_length;
+    uint64_t rx_token;
     int backend_input_fd;
     int backend_output_fd;
     bool packed;
@@ -54,28 +61,36 @@ static void my_virtio_console_drain_rx(MyVirtioStateConsole *s)
         return;
     }
 
-    for (;;) {
-        uint8_t buf[4096];
+    for (unsigned int budget = 0; budget < 64; budget++) {
         struct virtio_backend_io io = {
             .type = VIRTIO_BACKEND_IO_STREAM,
-            .buf = buf,
-            .cap = sizeof(buf),
+            .buf = s->rx_pending,
+            .cap = sizeof(s->rx_pending),
         };
         int ret;
 
-        ret = virtio_backend_read(s->backend, &io);
-        if (ret < 0) {
-            break;
+        if (s->rx_offset == s->rx_length) {
+            ret = virtio_backend_read(s->backend, &io);
+            if (ret <= 0) {
+                return;
+            }
+            s->rx_offset = 0;
+            s->rx_length = io.len;
+            s->rx_token = io.token;
         }
 
-        ret = virtio_receive(s->handle, io.buf, io.len);
+        ret = virtio_receive(s->handle, s->rx_pending + s->rx_offset,
+                             s->rx_length - s->rx_offset);
         if (ret <= 0) {
-            virtio_backend_read_done(s->backend, io.token, 0);
-            break;
+            return;
         }
 
-        virtio_backend_read_done(s->backend, io.token, 1);
+        s->rx_offset += ret;
+        if (s->rx_offset == s->rx_length) {
+            virtio_backend_read_done(s->backend, s->rx_token, 1);
+        }
     }
+    qemu_bh_schedule(s->rx_bh);
 }
 
 static void my_virtio_console_rx_bh(void *opaque)
@@ -220,7 +235,8 @@ static struct libvirtio_ops ops = {
 
 void my_virtio_console_create(hwaddr start, hwaddr size, qemu_irq irq,
                               const char *backend, const char *input_path,
-                              const char *output_path, bool packed,
+                              const char *output_path,
+                              const char *telnet_listen, bool packed,
                               const MyVirtioDmaConfig *dma)
 {
     MyVirtioStateConsole *s = MY_VIRTIO_CONSOLE(qdev_new(TYPE_MY_VIRTIO_CONSOLE));
@@ -239,6 +255,10 @@ void my_virtio_console_create(hwaddr start, hwaddr size, qemu_irq irq,
         qdev_prop_set_string(DEVICE(s), "output-path", output_path);
     }
 
+    if (telnet_listen && *telnet_listen) {
+        qdev_prop_set_string(DEVICE(s), "telnet-listen", telnet_listen);
+    }
+
     if (!backend || !g_strcmp0(backend, "external")) {
         qdev_prop_set_chr(DEVICE(s), "chardev", serial_hd(2));
     }
@@ -250,6 +270,32 @@ void my_virtio_console_create(hwaddr start, hwaddr size, qemu_irq irq,
     sysbus_connect_irq(SYS_BUS_DEVICE(s), 0, irq);
 }
 
+static void my_virtio_console_release(MyVirtioStateConsole *s)
+{
+    qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, NULL, NULL, NULL, NULL,
+                             false);
+    virtio_backend_destroy(s->backend);
+    s->backend = NULL;
+    if (s->rx_bh) {
+        qemu_bh_delete(s->rx_bh);
+        s->rx_bh = NULL;
+    }
+    if (s->handle) {
+        virtio_mmio_destroy(s->handle);
+        s->handle = NULL;
+    }
+    s->rx_offset = 0;
+    s->rx_length = 0;
+}
+
+static void my_virtio_console_exit(Notifier *notifier, void *data)
+{
+    MyVirtioStateConsole *s = container_of(notifier, MyVirtioStateConsole,
+                                         exit_notifier);
+
+    my_virtio_console_release(s);
+}
+
 static void my_virtio_console_realize(DeviceState *dev, Error **errp)
 {
     MyVirtioStateConsole *s = MY_VIRTIO_CONSOLE(dev);
@@ -259,8 +305,8 @@ static void my_virtio_console_realize(DeviceState *dev, Error **errp)
         .iommu = s->iommu,
         .endpoint_id = s->endpoint_id,
     };
-    enum virtio_backend_console_backend backend_type =
-        VIRTIO_BACKEND_CONSOLE_EXTERNAL;
+    enum virtio_backend_console_backend backend_type;
+    struct virtio_backend_info info;
     struct virtio_backend_callbacks backend_callbacks = {
         .event = my_virtio_console_backend_event,
     };
@@ -271,28 +317,20 @@ static void my_virtio_console_realize(DeviceState *dev, Error **errp)
         .u.console.backend = VIRTIO_BACKEND_CONSOLE_EXTERNAL,
         .u.console.host_write = my_virtio_console_host_write,
         .u.console.host_opaque = s,
+        .u.console.telnet_listen = s->telnet_listen,
     };
 
     s->backend_input_fd = -1;
     s->backend_output_fd = -1;
 
-    if (!s->backend_name || !*s->backend_name ||
-        !g_strcmp0(s->backend_name, "external")) {
-        backend_type = VIRTIO_BACKEND_CONSOLE_EXTERNAL;
-    } else if (!g_strcmp0(s->backend_name, "stdio")) {
-        backend_type = VIRTIO_BACKEND_CONSOLE_STDIO;
-    } else if (!g_strcmp0(s->backend_name, "fd")) {
-        backend_type = VIRTIO_BACKEND_CONSOLE_FD;
-    } else if (!g_strcmp0(s->backend_name, "pty")) {
-        backend_type = VIRTIO_BACKEND_CONSOLE_PTY;
-    } else {
-        error_setg(errp,
-                   "invalid my-virtio-console backend '%s', expected external, stdio, fd, or pty",
+    if (virtio_backend_console_parse(s->backend_name ?: "external",
+                                     &backend_config) < 0) {
+        error_setg(errp, "invalid my-virtio-console backend '%s'",
                    s->backend_name);
         return;
     }
 
-    backend_config.u.console.backend = backend_type;
+    backend_type = backend_config.u.console.backend;
     if (backend_type == VIRTIO_BACKEND_CONSOLE_FD) {
         if (!s->input_path || !*s->input_path ||
             !s->output_path || !*s->output_path) {
@@ -301,7 +339,9 @@ static void my_virtio_console_realize(DeviceState *dev, Error **errp)
             return;
         }
 
-        s->backend_input_fd = qemu_open_old(s->input_path, O_RDONLY | O_NONBLOCK);
+        s->backend_input_fd = qemu_open_old(s->input_path,
+            (!g_strcmp0(s->input_path, s->output_path) ? O_RDWR : O_RDONLY) |
+            O_NONBLOCK);
         if (s->backend_input_fd < 0) {
             error_setg_errno(errp, errno,
                              "failed to open my-virtio-console input-path '%s'",
@@ -351,14 +391,14 @@ static void my_virtio_console_realize(DeviceState *dev, Error **errp)
         goto fail_open;
     }
 
-    if (backend_type == VIRTIO_BACKEND_CONSOLE_PTY) {
-        struct virtio_backend_info info;
-
-        if (!virtio_backend_get_info(s->backend, &info) &&
-            info.type == VIRTIO_BACKEND_CONSOLE &&
-            info.u.console.pty_path) {
+    if (!virtio_backend_get_info(s->backend, &info)) {
+        if (info.u.console.pty_path) {
             info_report("my-virtio-console pty backend slave path: %s",
                         info.u.console.pty_path);
+        }
+        if (info.u.console.telnet_listen) {
+            info_report("my-virtio-console telnet listener: %s",
+                        info.u.console.telnet_listen);
         }
     }
 
@@ -372,9 +412,20 @@ static void my_virtio_console_realize(DeviceState *dev, Error **errp)
                                  NULL,
                                  true);
     }
+    s->exit_notifier.notify = my_virtio_console_exit;
+    qemu_add_exit_notifier(&s->exit_notifier);
+    s->exit_registered = true;
     return;
 
 fail_open:
+    if (s->handle) {
+        virtio_mmio_destroy(s->handle);
+        s->handle = NULL;
+    }
+    if (s->rx_bh) {
+        qemu_bh_delete(s->rx_bh);
+        s->rx_bh = NULL;
+    }
     if (s->backend_output_fd >= 0 && s->backend_output_fd != s->backend_input_fd) {
         close(s->backend_output_fd);
     }
@@ -389,12 +440,11 @@ static void my_virtio_console_unrealize(DeviceState *dev)
 {
     MyVirtioStateConsole *s = MY_VIRTIO_CONSOLE(dev);
 
-    if (s->rx_bh) {
-        qemu_bh_delete(s->rx_bh);
-        s->rx_bh = NULL;
+    if (s->exit_registered) {
+        qemu_remove_exit_notifier(&s->exit_notifier);
+        s->exit_registered = false;
     }
-    virtio_backend_destroy(s->backend);
-    s->backend = NULL;
+    my_virtio_console_release(s);
 }
 
 static const Property my_virtio_console_properties[] = {
@@ -402,6 +452,7 @@ static const Property my_virtio_console_properties[] = {
     DEFINE_PROP_STRING("backend", MyVirtioStateConsole, backend_name),
     DEFINE_PROP_STRING("input-path", MyVirtioStateConsole, input_path),
     DEFINE_PROP_STRING("output-path", MyVirtioStateConsole, output_path),
+    DEFINE_PROP_STRING("telnet-listen", MyVirtioStateConsole, telnet_listen),
 };
 
 static void my_virtio_console_class_init(ObjectClass *klass, const void* data)

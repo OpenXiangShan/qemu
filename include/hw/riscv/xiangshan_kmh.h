@@ -113,6 +113,7 @@ typedef struct XiangshanKmhSoCState {
     char *my_virtio_console_backend;
     char *my_virtio_console_input_path;
     char *my_virtio_console_output_path;
+    char *my_virtio_console_telnet;
     char *my_virtio_keyboard_backend;
     char *my_virtio_keyboard_evdev_path;
     char *my_virtio_mouse_backend;
@@ -178,6 +179,7 @@ typedef struct XiangshanKmhState {
     char *my_virtio_console_backend;
     char *my_virtio_console_input_path;
     char *my_virtio_console_output_path;
+    char *my_virtio_console_telnet;
     char *my_virtio_keyboard_backend;
     char *my_virtio_keyboard_evdev_path;
     char *my_virtio_mouse_backend;
