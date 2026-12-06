@@ -1,5 +1,6 @@
 #include <stdbool.h>
 #include <string.h>
+#include "virtio_perf_internal.h"
 #include "utils.h"
 #include "virtio.h"
 #include "virtio_config.h"
@@ -354,6 +355,7 @@ static void virtio_queue_split_set_used_elem(struct virtio_queue *vq,
 	uint16_t used_idx;
 	struct vring_used_elem used_elem;
 	uint64_t used_idx_pa, used_elem_pa;
+	uint64_t perf_start;
 
 	used_idx_pa = vq->vring.used_pa +
 		      offsetof(struct vring_used, idx);
@@ -375,7 +377,11 @@ static void virtio_queue_split_set_used_elem(struct virtio_queue *vq,
 	}
 
 	used_idx++;
-	ret = my_guest_physical_write(vq->vdev, used_idx_pa, &used_idx, sizeof(used_idx));
+	perf_start = vperf_now(vq->vdev, VPERF_REQUEST);
+	ret = my_guest_physical_write(vq->vdev, used_idx_pa,
+				     &used_idx, sizeof(used_idx));
+	vperf_span(vq->vdev, VPERF_USED, perf_start, used_idx_pa,
+		   used_idx_pa, sizeof(used_idx), ret, head, used_idx);
 	if (ret != sizeof(used_idx)) {
 		my_print(vq->vdev, "%s: write failed at used_idx_pa=0x%lx\n",
 			 __FUNCTION__, used_idx_pa);
@@ -389,6 +395,8 @@ int virtio_queue_set_used_elem_checked(struct virtio_queue *vq, uint32_t head,
 	uint64_t used_idx_pa, used_elem_pa;
 	uint16_t used_idx, next_idx;
 	uint32_t slot;
+	uint64_t perf_start;
+	int perf_ret;
 
 	if (!vq || vq->layout != VIRTIO_QUEUE_LAYOUT_SPLIT || !vq->vdev ||
 	    !vq->desc_count || vq->desc_count > VIRTIO_QUEUE_MAX_DESC ||
@@ -407,8 +415,12 @@ int virtio_queue_set_used_elem_checked(struct virtio_queue *vq, uint32_t head,
 		return VIRTIO_EIO;
 	__sync_synchronize();
 	next_idx = used_idx + 1;
-	if (my_guest_physical_write(vq->vdev, used_idx_pa, &next_idx,
-				    sizeof(next_idx)) != sizeof(next_idx))
+	perf_start = vperf_now(vq->vdev, VPERF_REQUEST);
+	perf_ret = my_guest_physical_write(vq->vdev, used_idx_pa,
+					 &next_idx, sizeof(next_idx));
+	vperf_span(vq->vdev, VPERF_USED, perf_start, used_idx_pa,
+		   used_idx_pa, sizeof(next_idx), perf_ret, head, next_idx);
+	if (perf_ret != sizeof(next_idx))
 		return VIRTIO_EIO;
 	return 0;
 }
@@ -515,6 +527,8 @@ void my_virtio_queue_reset(struct virtio_queue *vq)
 		return;
 	}
 
+	if (vq->vdev)
+		vperf_reset(vq->vdev);
 	memset(vq, 0, sizeof(*vq));
 }
 
@@ -563,6 +577,7 @@ int virtio_queue_pop_checked(struct virtio_queue *vq, uint16_t *head)
 	if (val >= vq->desc_count)
 		return VIRTIO_EINVALID;
 	*head = val;
+	vperf_req_head(vq->vdev, val);
 	return 0;
 }
 

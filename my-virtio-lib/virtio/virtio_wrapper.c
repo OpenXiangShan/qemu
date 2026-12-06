@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <string.h>
+#include "virtio_perf_internal.h"
 #include "virtio.h"
 #include "virtio_wrapper.h"
 #include "virtio_mmio.h"
@@ -137,7 +138,9 @@ void virtio_process_req(virtio_handle_t handle)
 	if (!cb || !cb->process_req)
 		return;
 
+	vperf_batch_begin(&dev->dev);
 	cb->process_req(cb->data);
+	vperf_batch_end(&dev->dev);
 }
 
 int virtio_receive(virtio_handle_t handle, void *buf, int len)
@@ -230,6 +233,7 @@ virtio_handle_t virtio_mmio_create_ex(const char *name, uint64_t start, int len,
 		return NULL;
 	}
 
+	vperf_auto(&dev->dev);
 	return dev;
 }
 
@@ -239,6 +243,7 @@ void virtio_mmio_destroy(virtio_handle_t handle)
 
 	if (!dev)
 		return;
+	virtio_perf_close(handle);
 	if (dev->dev.emu && dev->dev.emu->disconnect)
 		dev->dev.emu->disconnect(&dev->dev);
 	virtio_clear_addr_trans_tables(&dev->dev);

@@ -92,3 +92,30 @@ their pioneering open-source hypervisor work.
 
 # License
 GPLv2 License -- see LICENSE.
+
+Console backends accept the existing `EXTERNAL`, `FD`, `PTY` and `STDIO`
+configurations. `TELNET` starts a TCP listener; `MULTI` selects an `outputs`
+mask containing `VIRTIO_BACKEND_CONSOLE_OUTPUT_PTY`, `_TELNET` and/or `_STDIO`.
+A zero mask disables host endpoints. `virtio_backend_console_parse()` converts
+`pty+telnet+stdio` (or a subset, `none`, `external`, `fd`) to this configuration.
+`telnet_listen` is an IPv4 address and port, default `0.0.0.0:0`;
+`virtio_backend_get_info()` reports both the PTY path and actual TCP address.
+
+Managed console writes enqueue data for independent output endpoints. Each
+endpoint has a byte limit (`tx_buffer_size`, default 1 MiB); an endpoint which
+cannot keep up is disabled with an error event and log, without blocking the
+other endpoints. TCP clients can reconnect; at most ten clients are accepted.
+All host inputs are merged into the backend RX queue, retaining each source's
+byte order. RX retains up to 256 packets of 4096 bytes each; managed endpoints
+pause reads when that queue is full. Explicit `push_readable()` injection
+returns `-ENOSPC` when full and `-EMSGSIZE` above 4096 bytes. Input is not
+echoed by the backend. Only one console per process
+may own stdio. A successful write reports queued bytes, not physical delivery.
+Destroy stops input and gives pending output up to two seconds to drain.
+Callers must stop invoking the backend before destroying it, and keep callback
+targets alive until destroy returns. Guest-facing receive adapters must retain
+unconsumed bytes if `virtio_receive()` accepts only part of a backend packet;
+`read_done(token, 1)` acknowledges the entire packet.
+
+Run `make test-console` for dependency-free console fanout, input, protocol,
+stdio ownership, reconnection and slow-client tests.

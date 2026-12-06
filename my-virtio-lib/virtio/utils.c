@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "virtio_perf_internal.h"
 #include "virtio_wrapper.h"
 #include "virtio_mmio.h"
 #include "virtio.h"
@@ -140,7 +141,8 @@ u32 do_udiv32(u32 dividend, u32 divisor, u32 * remainder)
 	return quotient;
 }
 
-int libvirtio_gphys_read(struct virtio_device *dev, uint64_t gpa, void *dst, uint32_t len)
+static int libvirtio_gphys_read_impl(struct virtio_device *dev, uint64_t gpa,
+				     void *dst, uint32_t len)
 {
 	struct virtio_mmio_dev *mdev = container_of(dev, struct virtio_mmio_dev, dev);
 	uint32_t done = 0;
@@ -149,7 +151,7 @@ int libvirtio_gphys_read(struct virtio_device *dev, uint64_t gpa, void *dst, uin
 		return -1;
 
 	if (!mdev->iommu)
-		return mdev->ops->guest_mem_read(gpa, dst, len, mdev->priv);
+		return vperf_mem_read(dev, gpa, gpa, dst, len);
 
 	while (done < len) {
 		uint64_t translated, mask;
@@ -167,15 +169,16 @@ int libvirtio_gphys_read(struct virtio_device *dev, uint64_t gpa, void *dst, uin
 		chunk = len - done;
 		if (mask != UINT64_MAX && chunk > (mask + 1) - ((gpa + done) & mask))
 			chunk = (uint32_t)((mask + 1) - ((gpa + done) & mask));
-		if (mdev->ops->guest_mem_read(translated, (uint8_t *)dst + done,
-					      chunk, mdev->priv) != (int)chunk)
+		if (vperf_mem_read(dev, gpa + done, translated,
+				   (uint8_t *)dst + done, chunk) != (int)chunk)
 			return done;
 		done += chunk;
 	}
 	return done;
 }
 
-int libvirtio_gphys_write(struct virtio_device *dev, uint64_t gpa, void *src, uint32_t len)
+static int libvirtio_gphys_write_impl(struct virtio_device *dev, uint64_t gpa,
+				      void *src, uint32_t len)
 {
 	struct virtio_mmio_dev *mdev = container_of(dev, struct virtio_mmio_dev, dev);
 	uint32_t done = 0;
@@ -184,7 +187,7 @@ int libvirtio_gphys_write(struct virtio_device *dev, uint64_t gpa, void *src, ui
 		return -1;
 
 	if (!mdev->iommu)
-		return mdev->ops->guest_mem_write(gpa, src, len, mdev->priv);
+		return vperf_mem_write(dev, gpa, gpa, src, len);
 
 	while (done < len) {
 		uint64_t translated, mask;
@@ -202,8 +205,8 @@ int libvirtio_gphys_write(struct virtio_device *dev, uint64_t gpa, void *src, ui
 		chunk = len - done;
 		if (mask != UINT64_MAX && chunk > (mask + 1) - ((gpa + done) & mask))
 			chunk = (uint32_t)((mask + 1) - ((gpa + done) & mask));
-		if (mdev->ops->guest_mem_write(translated, (uint8_t *)src + done,
-					       chunk, mdev->priv) != (int)chunk)
+		if (vperf_mem_write(dev, gpa + done, translated,
+				    (uint8_t *)src + done, chunk) != (int)chunk)
 			return done;
 		done += chunk;
 	}
@@ -302,9 +305,9 @@ int libvirtio_genirq_send_msi(struct virtio_device *dev, uint64_t addr,
 	return mdev->ops->genirq_ops.send_msi(addr, data, mdev->priv);
 }
 
-int libvirtio_submit_blk_io(struct virtio_device *dev,
-			    uint64_t sector, void *buf,
-			    int len, uint8_t flags)
+static int libvirtio_submit_blk_io_impl(struct virtio_device *dev,
+					uint64_t sector, void *buf,
+					int len, uint8_t flags)
 {
 	struct virtio_mmio_dev *mdev = container_of(dev, struct virtio_mmio_dev, dev);
 
@@ -412,4 +415,38 @@ int libvirtio_set_irq(struct virtio_device *dev)
 		return -1;
 
 	return mdev->ops->set_irq(mdev->priv);
+}
+
+/* These boundaries are shared by MMIO and GBUS integrations. */
+int libvirtio_gphys_read(struct virtio_device *dev, uint64_t gpa,
+			 void *dst, uint32_t len)
+{
+	uint64_t start = vperf_now(dev, VPERF_MEMORY);
+	int ret;
+
+	ret = libvirtio_gphys_read_impl(dev, gpa, dst, len);
+	vperf_span(dev, VPERF_MEM_READ, start, gpa, gpa, len, ret, 0, 0);
+	return ret;
+}
+
+int libvirtio_gphys_write(struct virtio_device *dev, uint64_t gpa,
+			  void *src, uint32_t len)
+{
+	uint64_t start = vperf_now(dev, VPERF_MEMORY);
+	int ret;
+
+	ret = libvirtio_gphys_write_impl(dev, gpa, src, len);
+	vperf_span(dev, VPERF_MEM_WRITE, start, gpa, gpa, len, ret, 0, 0);
+	return ret;
+}
+
+int libvirtio_submit_blk_io(struct virtio_device *dev, uint64_t sector,
+				void *buf, int len, uint8_t flags)
+{
+	uint64_t start = vperf_now(dev, VPERF_REQUEST);
+	int ret;
+
+	ret = libvirtio_submit_blk_io_impl(dev, sector, buf, len, flags);
+	vperf_span(dev, VPERF_BACKEND, start, 0, 0, len, ret, sector, flags);
+	return ret;
 }
