@@ -121,6 +121,7 @@ struct virtio_device {
 
 	struct virtio_notify *vn;
 	void *vn_data;
+	struct virtio_perf *perf; /* Private, never serialized. */
 };
 
 struct virtio_emulator {

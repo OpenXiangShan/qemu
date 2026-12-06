@@ -1,6 +1,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include "virtio_perf_internal.h"
 #include "virtio.h"
 #include "virtio_config.h"
 #include "virtio_mmio.h"
@@ -58,21 +59,35 @@ static struct virtio_gbus_dev *virtio_gbus_find(virtio_handle_t handle)
 static int virtio_gbus_read_csr(struct virtio_gbus_dev *gdev,
 				uint32_t addr, uint32_t *val)
 {
+	uint64_t start;
+	int ret;
+
 	if (!gdev || !gdev->ops || !gdev->ops->read || !val) {
 		return -1;
 	}
 
-	return gdev->ops->read(gdev->opaque, addr, val);
+	start = vperf_now(&gdev->mdev->dev, VPERF_MEMORY);
+	ret = gdev->ops->read(gdev->opaque, addr, val);
+	vperf_span(&gdev->mdev->dev, VPERF_CSR_READ, start, addr, addr,
+		   4, ret, 0, ret < 0 ? 0 : *val);
+	return ret;
 }
 
 static int virtio_gbus_write_csr(struct virtio_gbus_dev *gdev,
 				 uint32_t addr, uint32_t val)
 {
+	uint64_t start;
+	int ret;
+
 	if (!gdev || !gdev->ops || !gdev->ops->write) {
 		return -1;
 	}
 
-	return gdev->ops->write(gdev->opaque, addr, val);
+	start = vperf_now(&gdev->mdev->dev, VPERF_MEMORY);
+	ret = gdev->ops->write(gdev->opaque, addr, val);
+	vperf_span(&gdev->mdev->dev, VPERF_CSR_WRITE, start, addr, addr,
+		   4, ret, 0, val);
+	return ret;
 }
 
 static bool virtio_gbus_feature_selected(uint32_t features0, uint32_t features1,
@@ -276,6 +291,7 @@ virtio_handle_t virtio_gbus_create_ex(const char *name, uint64_t start, int len,
 	gdev->mdev = (struct virtio_mmio_dev *)handle;
 	gdev->ops = gbus_ops;
 	gdev->opaque = gbus_opaque;
+	vperf_transport(&gdev->mdev->dev, 1);
 	gdev->mdev->dev.vn = &gbus_notify;
 	gdev->mdev->dev.vn_data = gdev;
 	INIT_LIST_HEAD(&gdev->list);
@@ -293,7 +309,7 @@ virtio_handle_t virtio_gbus_create(const char *name, uint64_t start, int len,
 				     gbus_opaque, NULL);
 }
 
-int virtio_gbus_poll(virtio_handle_t handle)
+static int virtio_gbus_poll_impl(virtio_handle_t handle)
 {
 	struct virtio_gbus_dev *gdev = virtio_gbus_find(handle);
 	uint32_t features0 = 0;
@@ -406,4 +422,19 @@ int virtio_gbus_poll(virtio_handle_t handle)
 	gdev->update_seq = update_seq;
 	gdev->valid = true;
 	return 0;
+}
+
+int virtio_gbus_poll(virtio_handle_t handle)
+{
+	struct virtio_mmio_dev *mdev = handle;
+	uint64_t start;
+	int ret;
+
+	if (!mdev) {
+		return -1;
+	}
+	start = vperf_now(&mdev->dev, VPERF_REQUEST);
+	ret = virtio_gbus_poll_impl(handle);
+	vperf_span(&mdev->dev, VPERF_GBUS_POLL, start, 0, 0, 0, ret, 0, 0);
+	return ret;
 }

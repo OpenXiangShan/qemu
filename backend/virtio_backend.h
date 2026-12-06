@@ -58,6 +58,14 @@ enum virtio_backend_console_backend {
 	VIRTIO_BACKEND_CONSOLE_STDIO,
 	VIRTIO_BACKEND_CONSOLE_FD,
 	VIRTIO_BACKEND_CONSOLE_PTY,
+	VIRTIO_BACKEND_CONSOLE_TELNET,
+	VIRTIO_BACKEND_CONSOLE_MULTI,
+};
+
+enum virtio_backend_console_output {
+	VIRTIO_BACKEND_CONSOLE_OUTPUT_PTY = 1U << 0,
+	VIRTIO_BACKEND_CONSOLE_OUTPUT_TELNET = 1U << 1,
+	VIRTIO_BACKEND_CONSOLE_OUTPUT_STDIO = 1U << 2,
 };
 
 enum virtio_backend_input_profile {
@@ -113,6 +121,12 @@ struct virtio_backend_config {
 			int input_fd;
 			int output_fd;
 			int close_fds;
+			/* MULTI selects zero or more outputs. Other modes ignore it. */
+			unsigned int outputs;
+			/* IPv4 address:port; NULL uses 0.0.0.0:0. */
+			const char *telnet_listen;
+			/* Per-output byte limit; zero uses 1 MiB. */
+			size_t tx_buffer_size;
 		} console;
 
 		struct {
@@ -194,6 +208,8 @@ struct virtio_backend_info {
 		struct {
 			enum virtio_backend_console_backend backend;
 			const char *pty_path;
+			unsigned int outputs;
+			const char *telnet_listen;
 		} console;
 
 		struct {
@@ -245,5 +261,11 @@ int virtio_backend_push_readable(virtio_backend_handle_t handle,
 
 int virtio_backend_get_info(virtio_backend_handle_t handle,
 			    struct virtio_backend_info *info);
+
+/* Parse external/fd or a '+' separated pty/telnet/stdio list (also none).
+ * Only console.backend and console.outputs are changed; no I/O is started.
+ */
+int virtio_backend_console_parse(const char *text,
+				struct virtio_backend_config *config);
 
 #endif

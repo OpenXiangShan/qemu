@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <string.h>
+#include "virtio_perf_internal.h"
 #include "virtio_wrapper.h"
 #include "virtio.h"
 #include "virtio_mmio.h"
@@ -271,15 +272,23 @@ static void virtio_blk_req_complete(struct virtio_device *dev,
 		req->data = NULL;
 	}
 
+	vperf_phase(dev, VPERF_STATUS);
 	virtio_buf_to_iovec_write(dev, &req->status_iov, 1, &status, 1);
 
 	virtio_queue_set_used_elem(req->vq, req->head, req->len);
 
 	if (virtio_queue_should_signal(req->vq)) {
 		//my_print(dev, "####### %s need signal!!!\n", __FUNCTION__);
-		if (dev->vn && dev->vn->notify)
-			dev->vn->notify(dev, queueid);
+		if (dev->vn && dev->vn->notify) {
+			uint64_t perf_start = vperf_now(dev, VPERF_REQUEST);
+			int perf_result;
+
+			perf_result = dev->vn->notify(dev, queueid);
+			vperf_span(dev, VPERF_NOTIFY, perf_start, 0, 0, 0,
+				   perf_result, queueid, 0);
+		}
 	}
+	vperf_req_result(dev, status);
 }
 
 static void virtio_blk_req_process(void *data)
@@ -294,19 +303,20 @@ static void virtio_blk_req_process(void *data)
 	struct virtio_blk_outhdr hdr;
 
 	while (virtio_queue_available(vq)) {
+		vperf_req_begin(dev, vq);
 		rc = virtio_queue_get_iovec(vq, vbdev->iov,
 					    &iov_cnt, &len, &head);
 		if (rc) {
 			my_print(dev, "%s: failed to get iovec (error %d)\n",
 				 __FUNCTION__, rc);
-			continue;
+			goto perf_next;
 		}
 
 		if (head >= VIRTIO_BLK_QUEUE_SIZE) {
 			my_print(dev, "%s: invalid request head=%u\n",
 				 __FUNCTION__, head);
 			virtio_queue_set_used_elem(vq, head, 0);
-			continue;
+			goto perf_next;
 		}
 
 		req = &vbdev->reqs[head];
@@ -322,26 +332,29 @@ static void virtio_blk_req_process(void *data)
 		req->status_iov.addr = vbdev->iov[iov_cnt - 1].addr;
 		req->status_iov.len = vbdev->iov[iov_cnt - 1].len;
 
+		vperf_phase(dev, VPERF_HEADER);
 		len = virtio_iovec_to_buf_read(dev, &vbdev->iov[0], 1,
 					       &hdr, sizeof(hdr));
 		if (len < sizeof(hdr)) {
 			virtio_queue_set_used_elem(req->vq, req->head, 0);
-			continue;
+			goto perf_next;
 		}
 
+		vperf_req_meta(dev, hdr.sector, req->len, hdr.type);
+		vperf_phase(dev, VPERF_PAYLOAD);
 		switch (hdr.type) {
 		case VMM_VIRTIO_BLK_T_IN:
 			//my_print(dev, "######## %s VMM_VIRTIO_BLK_T_IN\n", __FUNCTION__);
 			req->data = (void *)my_alloc(dev, req->len);
 			if (!req->data) {
 				my_print(dev, "%s: %s malloc failed, len:%d\n", __FUNCTION__, VMM_VIRTIO_BLK_T_IN, req->len);
-				continue;
+				goto perf_next;
 			}
 			len = sizeof(struct virtio_iovec) * (iov_cnt - 2);
 			req->read_iov = (struct virtio_iovec *)my_alloc(dev, len);
 			if (!req->read_iov) {
 				my_print(dev, "%s: %s malloc failed, len:%d\n", __FUNCTION__, VMM_VIRTIO_BLK_T_IN, req->len);
-				continue;
+				goto perf_next;
 			}
 			req->read_iov_cnt = iov_cnt - 2;
 			for (i = 0; i < req->read_iov_cnt; i++) {
@@ -354,7 +367,7 @@ static void virtio_blk_req_process(void *data)
 			//	 (u64)hdr.sector, req->len);
 			if (my_submit_blk_request(dev, hdr.sector, req->data, req->len, MY_BLK_REQ_READ)) {
 				my_print(dev, "%s: submit_blk_request failed\n", __FUNCTION__);
-				continue;
+				goto perf_next;
 			}
 			virtio_blk_req_complete(dev, vbdev, req, MY_BLK_REQ_READ, VMM_VIRTIO_BLK_S_OK);
 
@@ -364,7 +377,7 @@ static void virtio_blk_req_process(void *data)
 			req->data = (void *)my_alloc(dev, req->len);
 			if (!req->data) {
 				my_print(dev, "%s: %s malloc failed, len:%d\n", __FUNCTION__, VMM_VIRTIO_BLK_T_IN, req->len);
-				continue;
+				goto perf_next;
 			}
 			if (virtio_iovec_to_buf_read(dev, &vbdev->iov[1],
 						     iov_cnt - 2, req->data,
@@ -379,7 +392,7 @@ static void virtio_blk_req_process(void *data)
 			//	 (u64)hdr.sector, req->len);
 			if (my_submit_blk_request(dev, hdr.sector, req->data, req->len, MY_BLK_REQ_WRITE)) {
 				my_print(dev, "%s: submit_blk_request failed\n", __FUNCTION__);
-				continue;
+				goto perf_next;
 			}
 			virtio_blk_req_complete(dev, vbdev, req, MY_BLK_REQ_WRITE, VMM_VIRTIO_BLK_S_OK);
 
@@ -408,7 +421,10 @@ static void virtio_blk_req_process(void *data)
 						VMM_VIRTIO_BLK_S_UNSUPP);
 			break;
 		}
+perf_next:
+		vperf_req_end(dev);
 	}
+	vperf_req_end(dev);
 
 }
 

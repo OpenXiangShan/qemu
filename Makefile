@@ -76,7 +76,7 @@ BACKEND_DEFS := \
 	-DVIRTIO_BACKEND_HAS_UI_VNC=$(if $(call backend_enabled,$(BACKEND_UI_VNC)),1,0)
 BACKEND_CFLAGS := -Ibackend -Ivirtio $(BACKEND_DEFS)
 
-VIRTIO_SRCS := virtio/fifo.c virtio/utils.c virtio/virtio.c \
+VIRTIO_SRCS := virtio/virtio_perf.c virtio/fifo.c virtio/utils.c virtio/virtio.c \
 	virtio/virtio_blk.c virtio/virtio_console.c virtio/virtio_mmio.c \
 	virtio/virtio_gbus.c \
 	virtio/virtio_net.c virtio/virtio_gpu.c virtio/virtio_input.c \
@@ -106,7 +106,7 @@ BACKEND_SRCS += backend/virtio_backend_net.c
 BACKEND_ARCHIVES += $(LIBSLIRP_ARCHIVE)
 endif
 ifneq ($(call backend_enabled,$(BACKEND_CONSOLE)),)
-BACKEND_SRCS += backend/virtio_backend_console.c
+BACKEND_SRCS += backend/virtio_backend_console.c backend/virtio_backend_console_telnet.c
 endif
 ifneq ($(call backend_enabled,$(BACKEND_GPU)),)
 BACKEND_SRCS += backend/virtio_backend_gpu.c
@@ -139,8 +139,8 @@ BACKEND_HEADERS := $(wildcard backend/*.h)
 BACKEND_OBJS := $(patsubst backend/%.c,$(BUILD_DIR)/backend/%.backend.o,$(BACKEND_SRCS))
 TARGET := $(OUTPUT_DIR)/libMyVirtio.a
 BACKEND_TARGET := $(OUTPUT_DIR)/libMyVirtio_backend.a
-TEST_SRCS := tests/virtio_iommu_smoke.c tests/virtio_blk_dma_test.c \
-	tests/virtio_video_resource_test.c \
+TEST_SRCS := tests/virtio_perf_test.c tests/virtio_iommu_smoke.c \
+	tests/virtio_blk_dma_test.c tests/virtio_video_resource_test.c \
 	tests/virtio_video_v10_wire_test.c tests/virtio_video_vq_chain_test.c \
 	tests/virtio_video_v10_eventq_test.c tests/virtio_video_v10_stream_test.c
 TEST_BINS := $(patsubst tests/%.c,$(BUILD_DIR)/tests/%,$(TEST_SRCS))
@@ -152,7 +152,7 @@ all: $(TARGET) $(BACKEND_TARGET)
 $(TARGET): $(VIRTIO_OBJS)
 	@mkdir -p $(OUTPUT_DIR)
 	$(AR) rcs $@ $^
-	@cp virtio/virtio_wrapper.h $(OUTPUT_DIR)/
+	@cp virtio/virtio_wrapper.h virtio/virtio_perf.h $(OUTPUT_DIR)/
 
 $(LIBVNCSERVER_ARCHIVE):
 	$(CMAKE) $(LIBVNCSERVER_CMAKE_FLAGS)
@@ -229,3 +229,17 @@ clean:
 	rm -f *.o *.backend.o virtio/*.o backend/*.backend.o
 	rm -f $(TARGET) $(BACKEND_TARGET)
 	rm -rf $(OUTPUT_DIR)
+
+# Console tests deliberately enable only the backend under test, with no GUI
+# or networking-library dependencies.
+.PHONY: test-console
+test-console:
+	@mkdir -p $(BUILD_DIR)/tests
+	$(CC) $(CFLAGS) -pthread -Ibackend \
+		-DVIRTIO_BACKEND_HAS_BLK=0 -DVIRTIO_BACKEND_HAS_NET=0 \
+		-DVIRTIO_BACKEND_HAS_GPU=0 -DVIRTIO_BACKEND_HAS_INPUT=0 \
+		-DVIRTIO_BACKEND_HAS_UI_VNC=0 -DVIRTIO_BACKEND_HAS_CONSOLE=1 \
+		tests/console_backend_smoke.c backend/virtio_backend.c \
+		backend/virtio_backend_queue.c backend/virtio_backend_console.c \
+		backend/virtio_backend_console_telnet.c -o $(BUILD_DIR)/tests/console_backend_smoke
+	$(BUILD_DIR)/tests/console_backend_smoke
