@@ -40,6 +40,12 @@ enum virtio_backend_io_type {
 	VIRTIO_BACKEND_IO_RUNTIME,
 };
 
+/* Zero-initialized net configurations retain the user-mode slirp backend. */
+enum virtio_backend_net_backend {
+	VIRTIO_BACKEND_NET_SLIRP = 0,
+	VIRTIO_BACKEND_NET_VDE,
+};
+
 enum virtio_backend_video_role {
 	VIRTIO_BACKEND_VIDEO_ENCODER = 0,
 	VIRTIO_BACKEND_VIDEO_SOURCE,
@@ -111,6 +117,9 @@ struct virtio_backend_config {
 			const char *host_ip;
 			const char *dhcp_start;
 			const char *dns_ip;
+			enum virtio_backend_net_backend backend;
+			/* Local VDE switch directory, optionally prefixed with vde://. */
+			const char *vde_url;
 		} net;
 
 		struct {

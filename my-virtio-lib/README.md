@@ -1,4 +1,36 @@
 # Overview
+
+The optional host network backend supports slirp (the default) and VDE.
+Set `config.u.net.backend = VIRTIO_BACKEND_NET_VDE` and
+`config.u.net.vde_url` to a local VDE switch directory, optionally prefixed
+with `vde://`. The vendored VDE-2 socket client is compiled from source and
+merged into `libMyVirtio_backend.a`; no system VDE library, development
+headers, dynamic plugins or `-ldl` are needed for this backend.
+`BACKEND_NET=n` omits both net backends and the bundled VDE/slirp builds.
+See [VDE client build](tools/vde-client/README.md) for the pinned subtree
+and static build details. Other plugin URLs belong in external tools.
+
+Multiple instances can connect to a user-owned `vde_switch` without TAP or
+host network privileges. Give each frontend a unique guest-visible MAC and
+IP. An external `vde_plug SWITCH slirp://` gateway can supply outbound
+network access; configure forwarding on that gateway, not `u.net.hostfwd`.
+The backend reports a lost switch connection and requires recreation to
+reconnect. Backend callbacks only notify frontend schedulers; guest DMA
+must remain on the frontend's device thread.
+
+For configuration-driven deployment, supervision, SSH links and a shared
+slirp gateway, see [virtio-netctl](tools/vde-net/README.md). It runs without
+root and exposes `up`, `status`, `commands`, `env` and `down` operations.
+Each node publishes a local `network.json`; `ep create`, `ep env`,
+`ep list`, `ep status` and `ep remove` manage endpoint identities independently
+of shared services. Launchers consume a VDE URL and stable MAC. Guest DHCP
+setup is printed for execution inside Linux, without changing its image.
+
+For the real-switch backend smoke test, start an isolated VDE switch and
+run `make BACKEND_NET=y test-net-vde VDE_TEST_SWITCH=DIR VDE_TEST_PID=PID`.
+The test terminates that switch and checks full Ethernet frames, deferred
+RX consumption, queue pressure, disconnect reporting and shutdown.
+
 A lightweight, bare-metal virtio backend library that enables developers to quickly
 implement virtio devices (e.g., virtio-net, virtio-blk) in hypervisors, VMMs, or
 other environments.

@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "name": "lab77",
+  "runtime": {
+    "source": "/path/to/private/runtime/usr",
+    "lib_dir": "lib/x86_64-linux-gnu"
+  },
+  "nodes": {
+    "local": {
+      "local": true,
+      "run_dir": "~/.my-virtio-net/lab77/local"
+    }
+  },
+  "gateway": {
+    "node": "local",
+    "address": "10.77.0.2/24",
+    "dhcp_start": "10.77.0.100",
+    "dns": "10.77.0.3"
+  }
+}
