@@ -12,6 +12,7 @@
 #include "qemu/main-loop.h"
 
 #include "qemu/cutils.h"
+#include "net/util.h"
 
 struct MyVirtioStateNet {
     /*< private >*/
@@ -29,6 +30,9 @@ struct MyVirtioStateNet {
     char *host_ip;
     char *dhcp_start;
     char *dns_ip;
+    char *backend_name;
+    char *vde_url;
+    char *mac_string;
     uint8_t mac[6];
     bool packed;
     void *iommu;
@@ -213,7 +217,8 @@ void my_virtio_net_create(hwaddr start, hwaddr size, qemu_irq irq,
                           const char *hostfwd, const char *network,
                           const char *netmask, const char *host_ip,
                           const char *dhcp_start, const char *dns_ip,
-                          bool packed, const MyVirtioDmaConfig *dma)
+                          const char *backend, const char *vde_url,
+                          const char *mac, bool packed, const MyVirtioDmaConfig *dma)
 {
     MyVirtioStateNet *s = MY_VIRTIO_NET(qdev_new("my-virtio-net"));
 
@@ -225,6 +230,9 @@ void my_virtio_net_create(hwaddr start, hwaddr size, qemu_irq irq,
     s->host_ip = g_strdup(host_ip ? host_ip : "");
     s->dhcp_start = g_strdup(dhcp_start ? dhcp_start : "");
     s->dns_ip = g_strdup(dns_ip ? dns_ip : "");
+    s->backend_name = g_strdup(backend && *backend ? backend : "slirp");
+    s->vde_url = g_strdup(vde_url ? vde_url : "");
+    s->mac_string = g_strdup(mac ? mac : "");
     s->packed = packed;
     s->iommu = dma ? dma->iommu : NULL;
     s->endpoint_id = dma ? dma->endpoint_id : 0;
@@ -255,6 +263,18 @@ static void my_virtio_net_realize(DeviceState *dev, Error **errp)
         .callback_opaque = s,
     };
 
+    if (!strcmp(s->backend_name, "vde")) {
+        backend_config.u.net.backend = VIRTIO_BACKEND_NET_VDE;
+        if (!*s->vde_url || *s->hostfwd) {
+            error_setg(errp, "VDE requires my-virtio-net-vde-url; "
+                       "configure hostfwd on the external slirp gateway");
+            return;
+        }
+    } else if (strcmp(s->backend_name, "slirp")) {
+        error_setg(errp, "my-virtio-net-backend must be slirp or vde");
+        return;
+    }
+
     memory_region_init_io(&s->iomem, OBJECT(dev), &my_virtio_net_mmio_ops, s,
         "my-virtio-net-regs", 0x1000);
 
@@ -268,8 +288,15 @@ static void my_virtio_net_realize(DeviceState *dev, Error **errp)
     s->mac[3] = 0x12;
     s->mac[4] = 0x34;
     s->mac[5] = 0x56;
+    if (*s->mac_string && (net_parse_macaddr(s->mac, s->mac_string) < 0 ||
+                          (s->mac[0] & 1) ||
+                          !memcmp(s->mac, "\0\0\0\0\0\0", 6))) {
+        error_setg(errp, "my-virtio-net-mac must be a nonzero unicast MAC");
+        return;
+    }
 
     s->rx_bh = qemu_bh_new(my_virtio_net_rx_bh, s);
+    backend_config.u.net.vde_url = s->vde_url;
     backend_config.u.net.hostfwd = s->hostfwd;
     backend_config.u.net.mac = s->mac;
     backend_config.u.net.network = s->network;
@@ -295,12 +322,16 @@ static void my_virtio_net_unrealize(DeviceState *dev)
 {
     MyVirtioStateNet *s = MY_VIRTIO_NET(dev);
 
+    /* Stop backend producers before releasing their notification target. */
+    virtio_backend_destroy(s->backend);
+    s->backend = NULL;
     if (s->rx_bh) {
         qemu_bh_delete(s->rx_bh);
         s->rx_bh = NULL;
     }
-    virtio_backend_destroy(s->backend);
-    s->backend = NULL;
+    g_free(s->backend_name);
+    g_free(s->vde_url);
+    g_free(s->mac_string);
     g_free(s->hostfwd);
     s->hostfwd = NULL;
     g_free(s->network);

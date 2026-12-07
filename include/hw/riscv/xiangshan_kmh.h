@@ -104,6 +104,9 @@ typedef struct XiangshanKmhSoCState {
     void *my_virtio_ui;
     void *my_virtio_iommu_handle;
     char *my_virtio_blk_image;
+    char *my_virtio_net_backend;
+    char *my_virtio_net_vde_url;
+    char *my_virtio_net_mac;
     char *my_virtio_net_hostfwd;
     char *my_virtio_net_network;
     char *my_virtio_net_netmask;
@@ -170,6 +173,9 @@ typedef struct XiangshanKmhState {
     char *my_virtio_iommu_devices;
     char *my_virtio_iommu_mode_str;
     char *my_virtio_blk_image;
+    char *my_virtio_net_backend;
+    char *my_virtio_net_vde_url;
+    char *my_virtio_net_mac;
     char *my_virtio_net_hostfwd;
     char *my_virtio_net_network;
     char *my_virtio_net_netmask;

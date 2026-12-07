@@ -173,10 +173,28 @@ Machine options
 ``my-virtio-net=on|off``
    是否创建基于 libMyVirtio 的 virtio-mmio net 设备，默认 ``off``。
    其节点、地址和 IRQ 由 ``my-virtio-devices`` 中的 slot 决定。net backend
-   使用 libslirp user-mode 网络，不需要 ``/dev/net/tun`` 或 ``tap0`` 权限。
+   默认使用 libslirp user-mode 网络，也可选择 VDE；两者均可在不创建
+   宿主 TAP 的情况下运行。
+
+``my-virtio-net-backend=slirp|vde``
+   网络后端，默认 ``slirp``。``vde`` 将原始以太网帧接到外部 VDE 网络，
+   不创建本实例的 slirp/DHCP。VDE-2 客户端从 my-virtio-lib 的
+   ``third_party/vde2`` 源码编译，静态合入 ``libMyVirtio_backend.a``；
+   QEMU 无需安装或加载 ``libvdeplug.so``。
+
+``my-virtio-net-vde-url=<path>``
+   VDE 模式必填：用户自己的本地 ``vde_switch`` socket 目录，可加
+   ``vde://`` 前缀。不接受 ``slirp://``、``vxlan://`` 等插件 URL；
+   交换机、跨机链路和 slirp 网关由外部工具提供。
+   交换机断连会记录错误，恢复后需要重建后端，不会自动切回 slirp。
+
+``my-virtio-net-mac=<mac>``
+   设置 guest 可见的单播 MAC，默认保持 ``52:54:00:12:34:56``。
+   连接同一 VDE 网络的每个实例必须显式配置不同 MAC 和不同 IP。
 
 ``my-virtio-net-hostfwd=<rules>``
    my-virtio net 的 libslirp hostfwd 规则，默认空字符串表示不占用宿主端口。
+   VDE 模式不接受此参数，应在外部 slirp 网关配置转发。
    格式示例：``tcp:0.0.0.0:2222:10.0.2.15:22``。
    也可以省略 host bind IP 和 guest IP，例如 ``tcp::2222::22``；
    host bind IP 默认 ``0.0.0.0``，guest IP 默认使用当前
@@ -821,6 +839,44 @@ blk 和 console 可以一起打开：
 .. code-block:: bash
 
    -M xiangshan-kunminghu,generated-dtb=on,my-virtio-net=on,my-virtio-devices=net,my-virtio-net-hostfwd=tcp::2222::22,my-virtio-net-network=10.10.0.0,my-virtio-net-netmask=255.255.255.0,my-virtio-net-host-ip=10.10.0.2,my-virtio-net-dhcp-start=10.10.0.15,my-virtio-net-dns-ip=10.10.0.3
+
+VDE 共享网络可让多个实例直接互 ping，同时通过一个外部 slirp 网关访问
+宿主和外网。以下示例要求用户路径中已有 ``vde_switch``、vdeplug4 和
+``vdeplug_slirp`` 插件；可以把发行版软件包解包到用户目录，并为本次进程
+设置 ``LD_LIBRARY_PATH`` 和 ``VDEPLUGIN_PATH``，无需系统安装。这两个
+变量用于外部工具及其插件，QEMU 的静态 VDE 客户端不依赖它们。
+
+.. code-block:: bash
+
+   VDE_RUN=$(mktemp -d /tmp/myvirtio-vde.XXXXXX)
+   vde_switch -s "$VDE_RUN/sw" -d -p "$VDE_RUN/switch.pid"
+   vde_plug "$VDE_RUN/sw" "slirp:///v4/addr='10.77.0.2/24'/vnameserver=10.77.0.3"
+
+网关的前缀中含 ``/``，需要把上例中的内部引号保留给插件解析器。
+QEMU 启动时使用以下 machine 参数，并配上当前镜像匹配的固件和启动方式：
+
+.. code-block:: bash
+
+   -M "xiangshan-kunminghu,generated-dtb=on,my-virtio-net=on,my-virtio-devices=net,my-virtio-net-backend=vde,my-virtio-net-vde-url=$VDE_RUN/sw,my-virtio-net-mac=52:54:00:77:00:11"
+
+另一实例配置不同 MAC，并在 guest 中分别设置 ``10.77.0.11/24``、
+``10.77.0.12/24``，默认网关 ``10.77.0.2``。DNS 可以使用网关的
+``10.77.0.3``；若网关宿主的首个 DNS 无法解析目标域名，可配置已验证
+可达的外部 DNS，查询仍通过 slirp UDP 出口。
+
+跨服务器时，两端各运行一个交换机，本机实例连接各自交换机。以下命令将
+所有跨机帧放入一条 SSH 连接，远端需要配置匹配的可执行文件与运行库路径：
+
+.. code-block:: bash
+
+   vde_plug -- "$VDE_RUN/sw" = ssh -T user@remote-host \
+     'vde_plug /path/to/remote/switch'
+
+``--`` 防止 vdeplug4 将 SSH 的 ``-T`` 等参数当作自己的选项解析。
+同一广播域只配置一个 DHCP/slirp 网关；``10.77.0.2`` 代表该网关所在宿主，
+访问其他宿主使用其真实 IP。宿主服务需监听可访问的地址。guest 间 ICMP
+不经过 slirp；通过 slirp ping 宿主或公网还取决于宿主非特权 ICMP 权限，
+TCP/UDP 出口正常不表示外部 ICMP 一定可用。
 
 ``my-virtio-gpu=on`` 会创建 GPU 设备并按 ``my-virtio-devices`` 指定的 slot
 加入生成 DTB。GPU backend 会启动独立 VNC server，默认监听

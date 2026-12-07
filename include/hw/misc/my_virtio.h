@@ -32,7 +32,8 @@ void my_virtio_net_create(hwaddr start, hwaddr size, qemu_irq irq,
                           const char *hostfwd, const char *network,
                           const char *netmask, const char *host_ip,
                           const char *dhcp_start, const char *dns_ip,
-                          bool packed, const MyVirtioDmaConfig *dma);
+                          const char *backend, const char *vde_url,
+                          const char *mac, bool packed, const MyVirtioDmaConfig *dma);
 void my_virtio_console_create(hwaddr start, hwaddr size, qemu_irq irq,
                               const char *backend, const char *input_path,
                               const char *output_path,

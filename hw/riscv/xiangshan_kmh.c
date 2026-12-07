@@ -701,6 +701,9 @@ static void xiangshan_kmh_soc_realize(DeviceState *dev, Error **errp)
                              s->my_virtio_net_host_ip,
                              s->my_virtio_net_dhcp_start,
                              s->my_virtio_net_dns_ip,
+                             s->my_virtio_net_backend,
+                             s->my_virtio_net_vde_url,
+                             s->my_virtio_net_mac,
                              s->my_virtio_packed, &dma);
     }
 
@@ -1772,6 +1775,9 @@ static void xiangshan_kmh_machine_init(MachineState *machine)
     s->soc.kvm_m_mode = kvm_m_mode;
 #endif
     s->soc.my_virtio_blk_image = s->my_virtio_blk_image;
+    s->soc.my_virtio_net_backend = s->my_virtio_net_backend;
+    s->soc.my_virtio_net_vde_url = s->my_virtio_net_vde_url;
+    s->soc.my_virtio_net_mac = s->my_virtio_net_mac;
     s->soc.my_virtio_net_hostfwd = s->my_virtio_net_hostfwd;
     s->soc.my_virtio_net_network = s->my_virtio_net_network;
     s->soc.my_virtio_net_netmask = s->my_virtio_net_netmask;
@@ -2390,6 +2396,9 @@ static void xiangshan_kmh_set_my_virtio_net_hostfwd(Object *obj,
         s->_field = g_strdup(value ? value : ""); \
     }
 
+XIANGSHAN_KMH_NET_STR_PROP_ACCESSORS(backend, my_virtio_net_backend)
+XIANGSHAN_KMH_NET_STR_PROP_ACCESSORS(vde_url, my_virtio_net_vde_url)
+XIANGSHAN_KMH_NET_STR_PROP_ACCESSORS(mac, my_virtio_net_mac)
 XIANGSHAN_KMH_NET_STR_PROP_ACCESSORS(network, my_virtio_net_network)
 XIANGSHAN_KMH_NET_STR_PROP_ACCESSORS(netmask, my_virtio_net_netmask)
 XIANGSHAN_KMH_NET_STR_PROP_ACCESSORS(host_ip, my_virtio_net_host_ip)
@@ -2576,6 +2585,9 @@ static void xiangshan_kmh_machine_instance_init(Object *obj)
     s->my_virtio_iommu_devices = g_strdup("");
     s->my_virtio_iommu_mode_str = g_strdup("s1");
     s->my_virtio_blk_image = g_strdup("disk.img");
+    s->my_virtio_net_backend = g_strdup("slirp");
+    s->my_virtio_net_vde_url = g_strdup("");
+    s->my_virtio_net_mac = g_strdup("");
     s->my_virtio_net_hostfwd = g_strdup("");
     s->my_virtio_net_network = g_strdup("");
     s->my_virtio_net_netmask = g_strdup("");
@@ -2822,6 +2834,24 @@ static void xiangshan_kmh_machine_class_init(ObjectClass *klass, const void *dat
                                   xiangshan_kmh_set_my_virtio_blk_image);
     object_class_property_set_description(klass, "my-virtio-blk-image",
                                           "Disk image path for my-virtio block device");
+
+    object_class_property_add_str(klass, "my-virtio-net-backend",
+                                  xiangshan_kmh_get_my_virtio_net_backend,
+                                  xiangshan_kmh_set_my_virtio_net_backend);
+    object_class_property_set_description(klass, "my-virtio-net-backend",
+                                          "Network backend: slirp (default) or vde");
+
+    object_class_property_add_str(klass, "my-virtio-net-vde-url",
+                                  xiangshan_kmh_get_my_virtio_net_vde_url,
+                                  xiangshan_kmh_set_my_virtio_net_vde_url);
+    object_class_property_set_description(klass, "my-virtio-net-vde-url",
+                                          "Local VDE switch directory (optional vde:// prefix)");
+
+    object_class_property_add_str(klass, "my-virtio-net-mac",
+                                  xiangshan_kmh_get_my_virtio_net_mac,
+                                  xiangshan_kmh_set_my_virtio_net_mac);
+    object_class_property_set_description(klass, "my-virtio-net-mac",
+                                          "Guest-visible unicast MAC address");
 
     object_class_property_add_str(klass, "my-virtio-net-hostfwd",
                                   xiangshan_kmh_get_my_virtio_net_hostfwd,
