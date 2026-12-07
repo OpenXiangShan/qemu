@@ -42,6 +42,16 @@ def validate_cases(cases, assets):
                     or case["tier"] != "mr" or case.get("cpus") != 1
                     or case["timeout"] < 300 or set(case["assets"]) != ASSETS):
                 raise ValueError("invalid appcov topology/assets: " + case["id"])
+        if case["kind"] == "virtio-net-vde":
+            from vde_checks import ASSETS
+            if (case["group"] != "virtio-net-vde" or case["owner"] != "kmh"
+                    or case["tier"] != "mr" or case.get("cpus") != 1
+                    or case.get("hosts") not in (1, 2)
+                    or case.get("hosts") != ({"virtio-net-vde-local": 1,
+                                               "virtio-net-vde-two-hosts": 2}.get(case["id"]))
+                    or case.get("guests") != 2
+                    or case["timeout"] < 300 or set(case["assets"]) != ASSETS):
+                raise ValueError("invalid VDE topology/assets: " + case["id"])
         if case["kind"] == "virtio-video":
             from video_checks import CHECKS, SOCKET_MODES
             scenario = case.get("scenario")
@@ -190,6 +200,9 @@ def main():
     if (config["bosc:virtio-video"]["dependencies"] != ["bosc:check", "bosc:build-video"]
             or not {"bosc:build-video", "bosc:virtio-video"}.issubset(config["bosc:report"]["dependencies"])):
         raise ValueError("video jobs/report must consume the separate video build and results")
+    if (config["bosc:virtio-net-vde"]["dependencies"] != ["bosc:check", "bosc:build-vde"]
+            or not {"bosc:build-vde", "bosc:virtio-net-vde"}.issubset(config["bosc:report"]["dependencies"])):
+        raise ValueError("VDE jobs/report must consume the separate VDE build and results")
     if (config["bosc:appcov"]["extends"] != ".bosc:test"
             or "bosc:appcov" not in config["bosc:report"]["dependencies"]):
         raise ValueError("appcov must consume the system build and feed the final report")

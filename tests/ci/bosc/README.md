@@ -9,6 +9,11 @@ ITGen、OpenSBI、Linux 和 rootfs 都是 `images.lock.json` 锁定的输入。
 本机用户模式 Runner 已注册；目标 GitLab CI Lint 和线上调度仍需部署验收。
 Docker 化留到后续单独评估。
 
+VDE 已加入独立 `vde` profile 和 `virtio-net-vde` 测试组，分别覆盖同宿主双 QEMU
+共享交换机和跨宿主互通。Runner 在 31 就连接 32，在 32 就连接 31；
+两机共用 NFS，无需复制 QEMU 或镜像。无 root 的宿主工具准备、SSH、
+DHCP/互 ping、slirp TCP 出口和 EP 重启验收见 [VDE.md](VDE.md)。
+
 ## 服务器环境
 
 基线工具：Python >= 3.10、GCC/G++、GNU make、Ninja、pkg-config、Git、ldd、

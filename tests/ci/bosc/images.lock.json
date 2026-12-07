@@ -337,6 +337,23 @@
       "license": "GPL-2.0-or-later",
       "publication": "metadata-verified-20261126",
       "publication_note": "Immutable appcov 20261126 inputs uploaded and size/SHA256 verified with existing user JF authentication; firmware/kernel/rootfs reused. See TEST-CASES.md and ASSETS.md for acceptance and GitLab boundary."
+    },
+    "vde_guest_initrd": {
+      "path": "qemu-ci/virtio-net-vde/20261207/77d00f6a24c1/net-userland.cpio",
+      "jf_path": "hejian-workspace/guoyaxing/qemu-ci/virtio-net-vde/20261207/77d00f6a24c1/net-userland.cpio",
+      "size": 3300352,
+      "sha256": "77d00f6a24c1592df2373f6a083be981015ccd32e089e53917eff5b9b6ec7c2d",
+      "publication": "metadata-verified-20261207",
+      "source": "Unchanged BusyBox 1.36.1, its RV64 loader, libc and libresolv from the rootfs-net.cpio used by the November 30 Kunminghu net payload. No guest credentials/configuration files.",
+      "source_cpio_sha256": "87de2b255d51aadc7207c5c0f575f676e79e24e7645ec787a2fa577347128b09",
+      "files_sha256": {
+        "bin/busybox": "f2846dcdde1a36de8495900eea49ed43cb7521a7f8b18fa1639623539fbdf1a8",
+        "lib/ld-linux-riscv64-lp64d.so.1": "6839d91fc563a621c384400a11cba7ae12bf1ce484f05665db534a86cfb475cd",
+        "lib/libc.so.6": "4a8b8ac869f6765e95d07306831ab23ad80d7fd451829422dfd5de104cb0ae36",
+        "lib/libresolv.so.2": "e09aa2f180e4f4568f86b46f9bf3464fc342ce84d20f5cfd6b232298fa4b6095"
+      },
+      "license": "GPL-2.0-only AND LGPL-2.1-or-later",
+      "publication_note": "Published unchanged with extraction recipe, license texts and prebuilt-component provenance limits. Remote size/SHA256 and downloaded bytes verified using existing user JF authentication. See ASSETS.md for cold CI-download and cross-host acceptance; GitLab read-only token and pipeline are not separately verified."
     }
   }
 }

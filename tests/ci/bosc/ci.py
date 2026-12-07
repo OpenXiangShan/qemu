@@ -106,6 +106,9 @@ def run_cases(args, work, cases):
                 if case.get("kind") == "libqemu-compose-linux":
                     from compose_runner import cleanup_disks
                     cleanup_disks(work, case, directory)
+                if case.get("kind") == "virtio-net-vde":
+                    from vde_runner import cleanup as cleanup_vde
+                    cleanup_vde(work, case, directory)
         result = read_json(directory / "result.json")
         print(f"{result['status']} {case['id']} {result.get('message', '')}", flush=True)
         if result["status"] != "PASS":
@@ -129,8 +132,8 @@ def parser():
     p.add_argument("--case", action="append", help="select explicit local case(s), or filter already selected run cases")
     p.add_argument("--group", choices=sorted({c["group"] for c in catalog()}))
     p.add_argument("--jobs", type=int, default=8)
-    p.add_argument("--profile", choices=("all", "system", "libqemu", "video", "kmh-checkpoint"), default="all",
-                   help="build only: choose system/libqemu/video/kmh-checkpoint build (default all as selected)")
+    p.add_argument("--profile", choices=("all", "system", "libqemu", "video", "vde", "kmh-checkpoint"), default="all",
+                   help="build only: choose system/libqemu/video/vde/kmh-checkpoint build (default all as selected)")
     return p
 
 

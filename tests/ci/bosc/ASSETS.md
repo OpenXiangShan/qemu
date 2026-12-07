@@ -4,7 +4,33 @@
 六个文件；release 三项复用现有正式文件，其他三项新上传。
 随后从空缓存下载全部六项，在独立 checkout 构建 QEMU 并通过第一阶段全量验证。
 CI 本身仍只有读取接口，不执行上传或固件构建。
-当前锁文件包含二十三项输入，按选中用例取用；其中五项 checkpoint 输入仅在手动运行时使用。
+当前输入数量以锁文件为准，按选中用例取用；其中五项 checkpoint 输入仅在手动运行时使用。
+
+2026-12-07 新增 `vde_guest_initrd`，用于 31/32 双宿主 VDE 网络 case。
+它保留已验证 `rootfs-net.cpio` 中的 BusyBox 1.36.1，以及原来的 RV64 loader、
+libc 和 libresolv；不包含账号或 rootfs 配置，也不重新编译 Linux/OpenSBI。
+该 BusyBox 是动态程序，三个依赖必须与它一起提供；原 checkpoint 的静态 BusyBox
+没有网络 applet，不能替代。原输入 SHA256、每个 ELF 的 SHA256 均记录在锁内，
+不为这些预编译输入虚构源码 commit 或工具链构建来源。
+
+- 最小输入：`net-userland.cpio`，3,300,352 字节。
+- SHA256：`77d00f6a24c1592df2373f6a083be981015ccd32e089e53917eff5b9b6ec7c2d`。
+- 离线布局：`qemu-ci/virtio-net-vde/20261207/77d00f6a24c1/net-userland.cpio`。
+- JF：`hejian-workspace/guoyaxing/qemu-ci/virtio-net-vde/20261207/77d00f6a24c1/net-userland.cpio`。
+- 状态：`metadata-verified-20261207`；已发布并核验远端大小、SHA256 和回读字节。
+  CI 缓存未命中时按锁内 `jf_path` 下载，共享 cache 是可选加速。
+- 可用 `vde_initrd.py SOURCE_ROOTFS_NET_CPIO OUTPUT` 按锁重建，或通过
+  `--asset vde_guest_initrd=/absolute/path/net-userland.cpio` 提供已有文件。
+
+同一 JF 目录还保存 `source-evidence.tar.gz`、`provenance.json`、`manifest.json`
+和 `SHA256SUMS`。来源归档包含提取配方、发布前两份 CI 锁与标准许可证文本；
+它不声称拥有原预编译 BusyBox/glibc 的完整上游源码或工具链来源。
+发布记录位于 workspace 的 `test-artifacts/vde-jf-publish-20261207-124517/`。
+本轮使用全新空缓存执行正式 `ci.py select` 和 `ci.py assets --group virtio-net-vde`，
+`iommu_kernel` 与 `vde_guest_initrd` 均为 `origin=jf-verified`，大小和 SHA256
+全部匹配；证据见其中的 `cold-download-verification.json`。
+下载使用现有用户 JF 认证，GitLab 专用只读 token 和线上 pipeline 未单独验收。
+具体宿主准备、运行和 PASS 条件见 [VDE.md](VDE.md)。
 
 2026-10-27 的 APP 中断修复镜像由干净 Linux 提交
 `867b35c450d24d5cde20bcf9f1cc0b135fc872d9` 构建，工具链仍为

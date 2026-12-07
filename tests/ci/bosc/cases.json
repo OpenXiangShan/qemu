@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "deferred": [
-    "my-virtio beyond compose Linux blk, Kunminghu checkpoint blk and the narrow virtio-video loopback profile",
+    "my-virtio beyond compose/checkpoint blk, virtio-video and the two-host VDE network profile",
     "ACPI/UEFI boot",
     "KVM/M-mode/nested",
     "VFIO",
@@ -1198,6 +1198,36 @@
         "rootfs",
         "appcov_workload",
         "appcov_elf"
+      ]
+    },
+    {
+      "id": "virtio-net-vde-local",
+      "kind": "virtio-net-vde",
+      "group": "virtio-net-vde",
+      "owner": "kmh",
+      "tier": "mr",
+      "cpus": 1,
+      "hosts": 1,
+      "guests": 2,
+      "timeout": 600,
+      "assets": [
+        "iommu_kernel",
+        "vde_guest_initrd"
+      ]
+    },
+    {
+      "id": "virtio-net-vde-two-hosts",
+      "kind": "virtio-net-vde",
+      "group": "virtio-net-vde",
+      "owner": "kmh",
+      "tier": "mr",
+      "cpus": 1,
+      "hosts": 2,
+      "guests": 2,
+      "timeout": 600,
+      "assets": [
+        "iommu_kernel",
+        "vde_guest_initrd"
       ]
     }
   ]

@@ -26,6 +26,9 @@ def aggregate(work, group=None):
             if result["status"] not in ("PASS", "FAIL"):
                 raise ValueError("invalid case status")
             if result["status"] == "PASS":
+                if case["kind"] == "virtio-net-vde":
+                    from vde_checks import evidence_assertions
+                    evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
                 if case["kind"] == "appcov":
                     from appcov_checks import evidence_assertions
                     evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
@@ -86,6 +89,9 @@ def aggregate(work, group=None):
     video_manifest = work / "bundle-video/build.json"
     if video_manifest.exists():
         report["video_build"] = read_json(video_manifest)
+    vde_manifest = work / "bundle-vde/build.json"
+    if vde_manifest.exists():
+        report["vde_build"] = read_json(vde_manifest)
     kmh_manifest = work / "bundle-kmh-checkpoint/build.json"
     if kmh_manifest.exists():
         report["kmh_checkpoint_build"] = read_json(kmh_manifest)

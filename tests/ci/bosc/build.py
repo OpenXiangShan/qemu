@@ -24,11 +24,19 @@ LIB_CONFIGURE = [*(v for v in CONFIGURE if v != "--disable-my-virtio"),
 VIDEO_CONFIGURE = [*(v for v in CONFIGURE if v != "--disable-my-virtio"),
                    "--enable-my-virtio", "--disable-libqemu"]
 
+VDE_CONFIGURE = [*VIDEO_CONFIGURE, "--disable-vde", "--disable-slirp",
+                 "--disable-debug-info", "--disable-opengl", "--audio-drv-list=",
+                 "--disable-alsa", "--disable-pa", "--disable-jack",
+                 "--disable-pipewire", "--disable-sndio", "--disable-oss",
+                 "--disable-spice"]
+
 
 KMH_CHECKPOINT_CONFIGURE = [*VIDEO_CONFIGURE, "--enable-zstd", "--disable-debug-info"]
 
 
 def case_profile(case):
+    if case["kind"] == "virtio-net-vde":
+        return "vde"
     if case["kind"] == "kmh-checkpoint":
         return "kmh-checkpoint"
     if case["kind"].startswith("libqemu"):
@@ -68,6 +76,11 @@ def doctor(work, cases):
     appcov = any(c["kind"] == "appcov" for c in cases)
     if appcov:
         required += ["riscv64-linux-gnu-objdump"]
+    if any(c["kind"] == "virtio-net-vde" for c in cases):
+        cross_host = any(c["kind"] == "virtio-net-vde" and c["hosts"] == 2 for c in cases)
+        required += ["readelf", "nm"] + (["ssh"] if cross_host else [])
+        from vde_runner import settings
+        settings(cross_host)
     tools = {tool: shutil.which(tool) for tool in required}
     errors = [f"missing tool: {key}" for key, value in tools.items() if not value]
     if sys.version_info < (3, 10):
@@ -117,7 +130,7 @@ def doctor(work, cases):
 
 
 def build(work, cases, jobs=8, profile="all"):
-    for name in ("system", "libqemu", "video", "kmh-checkpoint"):
+    for name in ("system", "libqemu", "video", "vde", "kmh-checkpoint"):
         if profile not in ("all", name):
             continue
         selected = [c for c in cases if case_profile(c) == name]
@@ -138,7 +151,7 @@ def build_profile(work, cases, jobs, profile):
     env = os.environ.copy()
     env.update({"CCACHE_DIR": str(work / "ccache"),
                 "PIP_CACHE_DIR": str(work / "pip-cache")})
-    options = {"libqemu": LIB_CONFIGURE, "video": VIDEO_CONFIGURE,
+    options = {"libqemu": LIB_CONFIGURE, "video": VIDEO_CONFIGURE, "vde": VDE_CONFIGURE,
                "kmh-checkpoint": KMH_CHECKPOINT_CONFIGURE,
                "system": [*CONFIGURE, "--disable-libqemu"]}[profile]
     if any(c["kind"] in ("checkpoint", "kmh-checkpoint") for c in cases):
@@ -196,6 +209,10 @@ def verify_bundle(work, case):
             manifest.get("profile") != "video"
             or "--enable-my-virtio" not in manifest.get("configure", [])):
         raise ValueError("virtio-video requires a video-enabled build")
+    if case["kind"] == "virtio-net-vde" and (
+            manifest.get("profile") != "vde"
+            or not {"--enable-my-virtio", "--disable-vde", "--disable-slirp"}.issubset(manifest.get("configure", []))):
+        raise ValueError("VDE requires a my-virtio build with native QEMU VDE/slirp disabled")
     if case["kind"] == "kmh-checkpoint" and (
             manifest.get("profile") != "kmh-checkpoint"
             or not {"--enable-my-virtio", "--enable-zstd"}.issubset(manifest.get("configure", []))):

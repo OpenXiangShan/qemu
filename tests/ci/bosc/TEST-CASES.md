@@ -26,10 +26,11 @@
 
 ## 1. 覆盖范围与计数
 
-当前有 **50 个自动执行单元**：23 个 Linux 配置、1 个 ITGen 配置、4 个 qtest
-可执行文件、16 个 libqemu 用例、6 个 virtio-video 用例；另有 7 个 BOSC 和 4 个 Kunminghu 手动 checkpoint。
+当前有 **53 个自动执行单元**：23 个 Linux 配置、1 个 ITGen 配置、4 个 qtest
+可执行文件、16 个 libqemu 用例、6 个 virtio-video、1 个 appcov 和 2 个 VDE 用例；
+另有 7 个 BOSC 和 11 个 Kunminghu 手动 checkpoint。
 qtest 内部共 **38 个子测试**：die/timebase/DDR 11 个、AXI traffic 4 个、PCIe 11 个、
-DID mapper 12 个。普通 MR 最多选择 39 个执行单元，另有 11 个 extended 配置。
+DID mapper 12 个。普通 MR 最多选择 42 个执行单元，另有 11 个 extended 配置。
 
 | GitLab job | `--group` | 执行单元数 | 主要覆盖 |
 | --- | --- | ---: | --- |
@@ -41,13 +42,18 @@ DID mapper 12 个。普通 MR 最多选择 39 个执行单元，另有 11 个 ex
 | `bosc:iommu` | `iommu` | 5 | 原生 system IOMMU、Linux NVMe probe、direct DMA 和中断 |
 | `bosc:did-mapper` | `did-mapper` | 9 | debugfs 首次绑定前配置、NVMe direct DMA、故障恢复与各实例隔离 |
 | `bosc:virtio-video` | `virtio-video` | 6 | QOM 生命周期、640 帧回环像素/Binder、pause/reset、四类 socket 故障 |
+| `bosc:virtio-net-vde` | `virtio-net-vde` | 2 | 同宿主双 QEMU 共用 switch；跨宿主按 Runner 自动选择 31/32 对端；DHCP/双向大包 ping、slirp HTTP、EP 重连及清理 |
 | `bosc:libqemu` | `libqemu` | 16 | ABI/生命周期、core/compose API、ROM/reset、并发、guest exit、库模式 Linux |
 
 libqemu 的逐项测试点、PASS、独立构建 job/profile、资产和运行命令见
 [LIBQEMU.md](LIBQEMU.md)。它复用现有固定 release 镜像，覆盖原 machine 和 compose API 从零组装后的
 Linux 启动；组装存储用例从已有内核的 initramfs shell 测试独立磁盘。
 
-边界：my-virtio 仅覆盖 compose blk 与窄配置视频回环；本门禁不覆盖完整 ACPI/UEFI 启动、KVM/M-mode/nested、VFIO、
+VDE 用例的拓扑、固定输入、独立 build/profile、宿主准备和每项七个 PASS 检查见
+[VDE.md](VDE.md)。`virtio-net-vde-local` 使用本机两个 QEMU 和一个 switch；
+`virtio-net-vde-two-hosts` 要求两台真实宿主，不能用本机用例替代。
+
+边界：my-virtio 覆盖 compose blk、窄配置视频回环和单/双宿主 VDE 网络；本门禁不覆盖完整 ACPI/UEFI 启动、KVM/M-mode/nested、VFIO、
 cosim/devproxy、RTL/FPGA、直接 generated-DTB MCU 启动，也不包含 ITGen IOMMU
 完整套件。时基 qtest 会检查生成的 ACPI RHCT 字段，但不等于通过 UEFI/ACPI 启动。
 PCIe 测试使用 EDU 或 NVMe；当前没有单独的 ACS 配置空间能力/控制位断言。
