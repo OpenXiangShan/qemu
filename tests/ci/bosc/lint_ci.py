@@ -36,6 +36,16 @@ def validate_cases(cases, assets):
             raise ValueError(f"invalid case tier: {case['id']}")
         if not set(case["assets"]).issubset(assets):
             raise ValueError(f"unknown asset in {case['id']}")
+        if case["kind"] == "virtio-console":
+            from console_checks import ASSETS, CHECKS, MANAGED
+            scenario = case.get("scenario")
+            linux = scenario == "linux"
+            if (scenario not in CHECKS or case["group"] != "virtio-console" or case["owner"] != "kmh"
+                    or set(case["assets"]) != (ASSETS if linux else set())
+                    or case["timeout"] < (180 if linux else 60)
+                    or linux and (case.get("backend") not in (*MANAGED, "fd", "external") or case.get("cpus") != 1)
+                    or case["tier"] != ("extended" if linux and case["backend"] != "pty+telnet+stdio" else "mr")):
+                raise ValueError("invalid virtio-console case/assets: " + case["id"])
         if case["kind"] == "appcov":
             from appcov_checks import ASSETS
             if (case["group"] != "appcov" or case["owner"] != "kmh"
@@ -206,6 +216,9 @@ def main():
     if (config["bosc:appcov"]["extends"] != ".bosc:test"
             or "bosc:appcov" not in config["bosc:report"]["dependencies"]):
         raise ValueError("appcov must consume the system build and feed the final report")
+    if (config["bosc:virtio-console"]["dependencies"] != ["bosc:check", "bosc:build-console"]
+            or not {"bosc:build-console", "bosc:virtio-console"}.issubset(config["bosc:report"]["dependencies"])):
+        raise ValueError("console jobs/report must consume the separate console build and results")
     checkpoint = config["bosc:checkpoint"]
     if (checkpoint.get("when") != "manual" or checkpoint.get("dependencies") != []
             or checkpoint.get("needs") != []

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "deferred": [
-    "my-virtio beyond compose/checkpoint blk, virtio-video and the two-host VDE network profile",
+    "my-virtio beyond compose/checkpoint blk, console, virtio-video and the two-host VDE network profile",
     "ACPI/UEFI boot",
     "KVM/M-mode/nested",
     "VFIO",
@@ -1228,6 +1228,170 @@
       "assets": [
         "iommu_kernel",
         "vde_guest_initrd"
+      ]
+    },
+    {
+      "kind": "virtio-console",
+      "group": "virtio-console",
+      "owner": "kmh",
+      "id": "virtio-console-backend",
+      "scenario": "backend",
+      "tier": "mr",
+      "timeout": 60,
+      "assets": []
+    },
+    {
+      "kind": "virtio-console",
+      "group": "virtio-console",
+      "owner": "kmh",
+      "id": "virtio-console-config",
+      "scenario": "config",
+      "tier": "mr",
+      "timeout": 180,
+      "assets": []
+    },
+    {
+      "kind": "virtio-console",
+      "group": "virtio-console",
+      "owner": "kmh",
+      "id": "kmh-virtio-console-fanout",
+      "scenario": "linux",
+      "tier": "mr",
+      "timeout": 240,
+      "cpus": 1,
+      "backend": "pty+telnet+stdio",
+      "assets": [
+        "iommu_kernel",
+        "video_socket_firmware",
+        "kmh_checkpoint_initrd"
+      ]
+    },
+    {
+      "kind": "virtio-console",
+      "group": "virtio-console",
+      "owner": "kmh",
+      "id": "kmh-virtio-console-pty",
+      "scenario": "linux",
+      "tier": "extended",
+      "timeout": 240,
+      "cpus": 1,
+      "backend": "pty",
+      "assets": [
+        "iommu_kernel",
+        "video_socket_firmware",
+        "kmh_checkpoint_initrd"
+      ]
+    },
+    {
+      "kind": "virtio-console",
+      "group": "virtio-console",
+      "owner": "kmh",
+      "id": "kmh-virtio-console-telnet",
+      "scenario": "linux",
+      "tier": "extended",
+      "timeout": 240,
+      "cpus": 1,
+      "backend": "telnet",
+      "assets": [
+        "iommu_kernel",
+        "video_socket_firmware",
+        "kmh_checkpoint_initrd"
+      ]
+    },
+    {
+      "kind": "virtio-console",
+      "group": "virtio-console",
+      "owner": "kmh",
+      "id": "kmh-virtio-console-stdio",
+      "scenario": "linux",
+      "tier": "extended",
+      "timeout": 240,
+      "cpus": 1,
+      "backend": "stdio",
+      "assets": [
+        "iommu_kernel",
+        "video_socket_firmware",
+        "kmh_checkpoint_initrd"
+      ]
+    },
+    {
+      "kind": "virtio-console",
+      "group": "virtio-console",
+      "owner": "kmh",
+      "id": "kmh-virtio-console-pty-telnet",
+      "scenario": "linux",
+      "tier": "extended",
+      "timeout": 240,
+      "cpus": 1,
+      "backend": "pty+telnet",
+      "assets": [
+        "iommu_kernel",
+        "video_socket_firmware",
+        "kmh_checkpoint_initrd"
+      ]
+    },
+    {
+      "kind": "virtio-console",
+      "group": "virtio-console",
+      "owner": "kmh",
+      "id": "kmh-virtio-console-pty-stdio",
+      "scenario": "linux",
+      "tier": "extended",
+      "timeout": 240,
+      "cpus": 1,
+      "backend": "pty+stdio",
+      "assets": [
+        "iommu_kernel",
+        "video_socket_firmware",
+        "kmh_checkpoint_initrd"
+      ]
+    },
+    {
+      "kind": "virtio-console",
+      "group": "virtio-console",
+      "owner": "kmh",
+      "id": "kmh-virtio-console-telnet-stdio",
+      "scenario": "linux",
+      "tier": "extended",
+      "timeout": 240,
+      "cpus": 1,
+      "backend": "telnet+stdio",
+      "assets": [
+        "iommu_kernel",
+        "video_socket_firmware",
+        "kmh_checkpoint_initrd"
+      ]
+    },
+    {
+      "kind": "virtio-console",
+      "group": "virtio-console",
+      "owner": "kmh",
+      "id": "kmh-virtio-console-fd",
+      "scenario": "linux",
+      "tier": "extended",
+      "timeout": 240,
+      "cpus": 1,
+      "backend": "fd",
+      "assets": [
+        "iommu_kernel",
+        "video_socket_firmware",
+        "kmh_checkpoint_initrd"
+      ]
+    },
+    {
+      "kind": "virtio-console",
+      "group": "virtio-console",
+      "owner": "kmh",
+      "id": "kmh-virtio-console-external",
+      "scenario": "linux",
+      "tier": "extended",
+      "timeout": 240,
+      "cpus": 1,
+      "backend": "external",
+      "assets": [
+        "iommu_kernel",
+        "video_socket_firmware",
+        "kmh_checkpoint_initrd"
       ]
     }
   ]

@@ -132,8 +132,8 @@ def parser():
     p.add_argument("--case", action="append", help="select explicit local case(s), or filter already selected run cases")
     p.add_argument("--group", choices=sorted({c["group"] for c in catalog()}))
     p.add_argument("--jobs", type=int, default=8)
-    p.add_argument("--profile", choices=("all", "system", "libqemu", "video", "vde", "kmh-checkpoint"), default="all",
-                   help="build only: choose system/libqemu/video/vde/kmh-checkpoint build (default all as selected)")
+    p.add_argument("--profile", choices=("all", "system", "libqemu", "video", "vde", "console", "kmh-checkpoint"), default="all",
+                   help="build only: choose system/libqemu/video/vde/console/kmh-checkpoint build (default all as selected)")
     return p
 
 

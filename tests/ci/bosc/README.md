@@ -1,7 +1,8 @@
 # BOSC/KMH 本地回归与 GitLab 薄入口
 
-第一阶段先在 Linux x86_64 服务器本地运行。不需要 Docker、GitLab Runner、
-RISC-V 交叉编译器或 st-downloader。只有当前 QEMU/qtest 在本轮编译；MCU、QSPI、
+第一阶段先在 Linux x86_64 服务器本地运行。不需要 Docker、GitLab Runner 或
+st-downloader。普通启动组不需要 RISC-V 交叉编译器；console Linux 和 checkpoint
+组编译当前源码的 guest 测试程序时需要交叉工具链。只有当前 QEMU/qtest 和测试程序在本轮编译；MCU、QSPI、
 ITGen、OpenSBI、Linux 和 rootfs 都是 `images.lock.json` 锁定的输入。
 
 测试清单和执行器是本地与 GitLab 的同一份代码。当前范围不是两个 machine 的全部
@@ -32,6 +33,10 @@ checkout 必须匹配锁定 revision 且无 tracked 修改，不会 reset 或覆
 `--assets-dir` 只指定运行镜像，不自动提供构建依赖。
 
 Python 运行器及 QEMU QMP 模块使用标准库，离线 YAML 静态检查另需 PyYAML。
+VirtIO console 使用独立 `console` profile 和 `bosc:virtio-console` job，包含
+后端边界、参数/lifecycle、Linux 三端输入输出及 extended 组合测试，见
+[CONSOLE.md](CONSOLE.md)。Linux case 还需 RISC-V GNU gcc、objcopy 和 ld，
+复用现有锁定资产，不构建新的内核/固件。
 应用覆盖率 CI 还需 Python >= 3.11、pyelftools 和 RISC-V GNU objdump；
 用例及运行入口见 [TEST-CASES.md](TEST-CASES.md#应用覆盖率kmh-appcov-five-stage)，
 固定软件输入见 [ASSETS.md](ASSETS.md#appcov-五段式输入2026-11-26)。

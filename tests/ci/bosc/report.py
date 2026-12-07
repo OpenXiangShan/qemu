@@ -29,6 +29,9 @@ def aggregate(work, group=None):
                 if case["kind"] == "virtio-net-vde":
                     from vde_checks import evidence_assertions
                     evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
+                if case["kind"] == "virtio-console":
+                    from console_checks import evidence_assertions
+                    evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
                 if case["kind"] == "appcov":
                     from appcov_checks import evidence_assertions
                     evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
@@ -92,6 +95,9 @@ def aggregate(work, group=None):
     vde_manifest = work / "bundle-vde/build.json"
     if vde_manifest.exists():
         report["vde_build"] = read_json(vde_manifest)
+    console_manifest = work / "bundle-console/build.json"
+    if console_manifest.exists():
+        report["console_build"] = read_json(console_manifest)
     kmh_manifest = work / "bundle-kmh-checkpoint/build.json"
     if kmh_manifest.exists():
         report["kmh_checkpoint_build"] = read_json(kmh_manifest)

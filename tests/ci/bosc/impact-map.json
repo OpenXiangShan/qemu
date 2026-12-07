@@ -12,6 +12,16 @@
   "rules": [
     {
       "patterns": [
+        "tests/ci/bosc/virtio-console/*",
+        "tests/ci/bosc/console_*.py"
+      ],
+      "owners": [
+        "kmh"
+      ],
+      "reason": "KMH VirtIO console backends and multi-endpoint Linux acceptance"
+    },
+    {
+      "patterns": [
         "contrib/plugins/appcov.c",
         "contrib/appcov/*",
         "tests/ci/bosc/appcov/*",
