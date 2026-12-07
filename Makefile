@@ -10,12 +10,21 @@ endif
 GLIB_CFLAGS := $(shell pkg-config --cflags glib-2.0 2>/dev/null)
 LIBVNCSERVER_DIR := third_party/libvncserver
 LIBSLIRP_DIR := third_party/libslirp
+LIBVDEPLUG_DIR := third_party/vde2
 BUILD_DIR ?= build
 OUTPUT_DIR ?= output
 LIBVNCSERVER_BUILD_DIR := $(BUILD_DIR)/libvncserver
 LIBVNCSERVER_ARCHIVE := $(LIBVNCSERVER_BUILD_DIR)/libvncserver.a
 LIBSLIRP_BUILD_DIR := $(BUILD_DIR)/libslirp
 LIBSLIRP_ARCHIVE := $(LIBSLIRP_BUILD_DIR)/libslirp.a
+LIBVDEPLUG_BUILD_DIR := $(BUILD_DIR)/vde2
+LIBVDEPLUG_ARCHIVE := $(LIBVDEPLUG_BUILD_DIR)/libvdeplug.a
+# Only the socket client and its pathname helper are needed by the backend.
+# Keep the imported upstream tree unmodified and avoid its shared-only target.
+LIBVDEPLUG_SRCS := src/lib/libvdeplug.c src/common/canonicalize.c
+LIBVDEPLUG_OBJS := $(addprefix $(LIBVDEPLUG_BUILD_DIR)/,$(LIBVDEPLUG_SRCS:.c=.o))
+LIBVDEPLUG_HEADERS := $(wildcard $(LIBVDEPLUG_DIR)/include/*.h)
+LIBVDEPLUG_CFLAGS := -I$(LIBVDEPLUG_DIR)/include -Itools/vde-client
 BACKEND_MRI := $(BUILD_DIR)/libMyVirtio_backend.mri
 LIBVNCSERVER_CFLAGS := -I$(LIBVNCSERVER_DIR)/include -I$(LIBVNCSERVER_BUILD_DIR)/include
 LIBSLIRP_CFLAGS := -I$(LIBSLIRP_DIR)/src -I$(LIBSLIRP_BUILD_DIR)/src
@@ -102,8 +111,9 @@ ifneq ($(call backend_enabled,$(BACKEND_BLK)),)
 BACKEND_SRCS += backend/virtio_backend_blk.c
 endif
 ifneq ($(call backend_enabled,$(BACKEND_NET)),)
-BACKEND_SRCS += backend/virtio_backend_net.c
-BACKEND_ARCHIVES += $(LIBSLIRP_ARCHIVE)
+BACKEND_SRCS += backend/virtio_backend_net.c backend/virtio_backend_net_vde.c
+BACKEND_ARCHIVES += $(LIBSLIRP_ARCHIVE) $(LIBVDEPLUG_ARCHIVE)
+BACKEND_CFLAGS += -I$(LIBVDEPLUG_DIR)/include
 endif
 ifneq ($(call backend_enabled,$(BACKEND_CONSOLE)),)
 BACKEND_SRCS += backend/virtio_backend_console.c backend/virtio_backend_console_telnet.c
@@ -162,6 +172,16 @@ $(LIBSLIRP_ARCHIVE):
 	$(MAKE) -C $(LIBSLIRP_DIR) BUILD_DIR=$(abspath $(LIBSLIRP_BUILD_DIR)) \
 		CC="$(CC)" AR="$(AR)" PKG_CONFIG=pkg-config $(LIBQEMU_SLIRP_ARGS)
 
+$(LIBVDEPLUG_ARCHIVE): $(LIBVDEPLUG_OBJS)
+	$(AR) rcs $@ $^
+
+$(LIBVDEPLUG_BUILD_DIR)/%.o: $(LIBVDEPLUG_DIR)/%.c \
+		$(LIBVDEPLUG_HEADERS) tools/vde-client/config.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LIBVDEPLUG_CFLAGS) -MMD -MP -c $< -o $@
+
+-include $(LIBVDEPLUG_OBJS:.o=.d)
+
 $(VIDEO_INSTALL)/.built: tools/build-video-deps.sh \
 	third_party/video/SOURCES.md $(VIDEO_SOURCE_FILES)
 	CC="$(CC)" AR="$(AR)" tools/build-video-deps.sh \
@@ -192,7 +212,7 @@ $(BUILD_DIR)/.compile-config: force-config
 	@printf '%s\n' '$(CC) $(CFLAGS) $(BACKEND_CFLAGS)' > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
 
-$(VIRTIO_OBJS) $(BACKEND_OBJS): $(BUILD_DIR)/.compile-config
+$(VIRTIO_OBJS) $(BACKEND_OBJS) $(LIBVDEPLUG_OBJS): $(BUILD_DIR)/.compile-config
 
 $(BUILD_DIR)/virtio/%.o: virtio/%.c $(VIRTIO_HEADERS) backend/virtio_backend.h
 	@mkdir -p $(BUILD_DIR)/virtio
@@ -216,6 +236,8 @@ $(BUILD_DIR)/backend/bosc_video_codec.backend.o \
 $(BUILD_DIR)/backend/bosc_video_bridge.backend.o: $(VIDEO_DEPS)
 
 $(BUILD_DIR)/backend/virtio_backend_net.backend.o: $(LIBSLIRP_ARCHIVE)
+$(BUILD_DIR)/backend/virtio_backend_net_vde.backend.o: \
+		$(LIBVDEPLUG_DIR)/include/libvdeplug.h
 
 $(BUILD_DIR)/tests/%: tests/%.c $(TARGET)
 	@mkdir -p $(dir $@)
@@ -223,6 +245,15 @@ $(BUILD_DIR)/tests/%: tests/%.c $(TARGET)
 
 test: all $(TEST_BINS)
 	@set -e; for test_bin in $(TEST_BINS); do "$$test_bin"; done
+
+# This target terminates the isolated switch to verify disconnect handling.
+.PHONY: test-net-vde
+test-net-vde: all
+	@mkdir -p $(BUILD_DIR)/tests
+	$(CC) $(CFLAGS) -Ibackend tests/net_vde_backend_smoke.c \
+		$(BACKEND_TARGET) $$(pkg-config --libs glib-2.0) -pthread \
+		-o $(BUILD_DIR)/tests/net_vde_backend_smoke
+	$(BUILD_DIR)/tests/net_vde_backend_smoke "$(VDE_TEST_SWITCH)" "$(VDE_TEST_PID)"
 
 clean:
 	rm -rf $(BUILD_DIR)

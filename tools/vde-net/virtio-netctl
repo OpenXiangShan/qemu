@@ -1,0 +1,1199 @@
+#!/usr/bin/env python3
+"""Deploy and supervise user-owned VDE networks (Linux, Python >= 3.8)."""
+import argparse
+import contextlib
+import ctypes
+import errno
+import fcntl
+import hashlib
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import traceback
+
+PREFIX = "VIRTIO_NETCTL_RESULT="
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+HOST_ID = (Path("/etc/machine-id").read_text().strip()
+           if Path("/etc/machine-id").is_file() else BOOT_ID)
+SSH_DEFAULTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
+NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
+MAX_BUNDLE = 64 * 1024 * 1024
+
+# The bootstrap runs before the tool is installed. Its stdin is exclusively
+# the runtime archive; passwords are handled by the user's SSH setup.
+BOOTSTRAP = r'''
+import fcntl, hashlib, io, json, os, pathlib, shutil, sys, tarfile, tempfile
+p = json.loads(sys.argv[1])
+base = pathlib.Path(os.path.expanduser(p["install_dir"])).absolute()
+run = pathlib.Path(os.path.expanduser(p.get("run_dir") or
+    "~/.my-virtio-net/%s/%s" % (p["name"], p["node"]))).absolute()
+result = {"install_dir": str(base), "run_dir": str(run), "uid": os.getuid()}
+if max(len(os.fsencode(str(run / suffix))) for suffix in
+       ("management.sock", "sw/.4194304-99999")) >= 108:
+    raise ValueError("run_dir is too long for UNIX sockets")
+if run.exists():
+    owner = run / "owner.json"
+    expected = {"name": p["name"], "node": p["node"], "uid": os.getuid()}
+    if run.is_symlink() or run.stat().st_uid != os.getuid() or not owner.is_file() or json.loads(owner.read_text()) != expected:
+        raise ValueError("run_dir is not owned by this network/node: " + str(run))
+if p["operation"] == "install":
+    data = sys.stdin.buffer.read(64 * 1024 * 1024 + 1)
+    if len(data) > 64 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != p["release"]:
+        raise ValueError("runtime archive checksum/size mismatch")
+    releases = base / "releases"
+    releases.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = (base / "install.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    dest = releases / p["release"]
+    if not (dest / ".release.json").is_file():
+        if dest.exists():
+            raise ValueError("incomplete release already exists: " + str(dest))
+        stage = pathlib.Path(tempfile.mkdtemp(prefix=".install-", dir=str(releases)))
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+                for member in archive:
+                    name = pathlib.PurePosixPath(member.name)
+                    if name.is_absolute() or ".." in name.parts or not name.parts or name.parts[0] not in ("runtime", "virtio-netctl"):
+                        raise ValueError("unsafe runtime archive path")
+                    path = stage.joinpath(*name.parts)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if os.path.commonpath([str(stage), str(path.parent.resolve())]) != str(stage):
+                        raise ValueError("unsafe runtime archive parent")
+                    if member.isdir():
+                        path.mkdir(exist_ok=True)
+                    elif member.issym():
+                        target = os.path.normpath(str(path.parent / member.linkname))
+                        if os.path.isabs(member.linkname) or os.path.commonpath([str(stage), target]) != str(stage):
+                            raise ValueError("unsafe runtime archive symlink")
+                        path.symlink_to(member.linkname)
+                    elif member.isfile():
+                        with archive.extractfile(member) as src, path.open("wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                        path.chmod(member.mode & 0o777)
+                    else:
+                        raise ValueError("unsupported runtime archive member")
+            (stage / ".release.json").write_text(json.dumps({"sha256": p["release"]}) + "\n")
+            stage.rename(dest)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+    result["release_dir"] = str(dest)
+else:
+    desired = run / "desired.json"
+    result["entry"] = json.loads(desired.read_text())["entry"] if desired.is_file() else None
+print("VIRTIO_NETCTL_RESULT=" + json.dumps(result))
+'''
+
+
+class Error(Exception):
+    pass
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        return default
+
+
+def write_json(path, value):
+    path = Path(path)
+    temporary = path.with_name(path.name + ".tmp-%s" % os.getpid())
+    temporary.write_text(json.dumps(value, indent=2) + "\n")
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def fields(value, allowed, label):
+    if not isinstance(value, dict):
+        raise Error(label + " must be an object")
+    unknown = set(value) - set(allowed.split())
+    if unknown:
+        raise Error("unknown %s fields: %s" % (label, ", ".join(sorted(unknown))))
+
+
+def valid_name(value, label):
+    if not isinstance(value, str) or not NAME.fullmatch(value):
+        raise Error(label + " must contain 1-32 letters, digits, underscores or hyphens")
+
+
+def load_config(filename):
+    path = Path(filename).expanduser().absolute()
+    cfg = read_json(path)
+    fields(cfg, "version name runtime nodes gateway links guests ssh_options ready_timeout", "config")
+    if cfg.get("version") != 1:
+        raise Error("config version must be 1")
+    valid_name(cfg.get("name"), "network name")
+    if not isinstance(cfg.get("nodes"), dict) or not cfg["nodes"]:
+        raise Error("nodes must be a nonempty object")
+    cfg.setdefault("links", [])
+    cfg.setdefault("guests", {})
+    cfg.setdefault("ssh_options", [])
+    cfg.setdefault("ready_timeout", 30)
+    if not isinstance(cfg["ready_timeout"], (int, float)) or not 1 <= cfg["ready_timeout"] <= 300:
+        raise Error("ready_timeout must be between 1 and 300 seconds")
+    for key, node in cfg["nodes"].items():
+        valid_name(key, "node name")
+        fields(node, "local ssh python ssh_options install_dir run_dir", "node " + key)
+        if bool(node.get("local")) == bool(node.get("ssh")):
+            raise Error("node %s needs exactly one of local:true or ssh" % key)
+        if node.get("ssh") and (not isinstance(node["ssh"], str) or node["ssh"].startswith("-") or re.search(r"\s", node["ssh"])):
+            raise Error("invalid SSH target for " + key)
+        node.setdefault("python", "python3")
+        node.setdefault("ssh_options", [])
+        node.setdefault("install_dir", "~/.local/share/my-virtio-net")
+        for field in ("python", "install_dir", "run_dir"):
+            if field in node and (not isinstance(node[field], str) or not node[field] or "\0" in node[field]):
+                raise Error("invalid %s for %s" % (field, key))
+        for field in ("install_dir", "run_dir"):
+            if field in node and not (node[field].startswith("/") or node[field].startswith("~/")):
+                raise Error("%s must be absolute or start with ~/" % field)
+        for options in (node["ssh_options"], cfg["ssh_options"]):
+            if not isinstance(options, list) or any(not isinstance(x, str) or "\0" in x for x in options):
+                raise Error("ssh_options must be a list of strings")
+            if any(x in ("-t", "-tt", "-n", "-f", "-N") for x in options):
+                raise Error("ssh_options must preserve noninteractive stdin/stdout")
+    if "runtime" in cfg:
+        fields(cfg["runtime"], "source lib_dir", "runtime")
+        if not isinstance(cfg["runtime"].get("source"), str):
+            raise Error("runtime.source is required")
+        source = Path(os.path.expandvars(cfg["runtime"]["source"])).expanduser()
+        cfg["runtime"]["source"] = str((path.parent / source).resolve())
+    parent = {key: key for key in cfg["nodes"]}
+
+    def find(key):
+        while parent[key] != key:
+            key = parent[key]
+        return key
+
+    if not isinstance(cfg["links"], list):
+        raise Error("links must be a list")
+    for link in cfg["links"]:
+        fields(link, "from to", "link")
+        left, right = link.get("from"), link.get("to")
+        if left not in parent or right not in parent or find(left) == find(right):
+            raise Error("links must form a tree/forest without duplicate edges or loops")
+        parent[find(left)] = find(right)
+    gateway = cfg.get("gateway")
+    network = None
+    if gateway is not None:
+        fields(gateway, "node address dhcp_start dns tcp_forwards", "gateway")
+        if gateway.get("node") not in parent:
+            raise Error("unknown gateway node")
+        address = ipaddress.IPv4Interface(gateway["address"])
+        network = address.network
+        dns = ipaddress.IPv4Address(gateway["dns"])
+        dhcp = ipaddress.IPv4Address(gateway["dhcp_start"])
+        if any(x not in network or x in (network.network_address, network.broadcast_address) for x in (address.ip, dns, dhcp)) or len({address.ip, dns, dhcp}) != 3:
+            raise Error("gateway, DNS and DHCP start need distinct usable subnet addresses")
+        for rule in gateway.get("tcp_forwards", []):
+            fields(rule, "bind host_port guest_ip guest_port", "TCP forward")
+            ipaddress.IPv4Address(rule.get("bind", "127.0.0.1"))
+            if ipaddress.IPv4Address(rule["guest_ip"]) not in network:
+                raise Error("TCP forward guest is outside the network")
+            if any(not isinstance(rule[x], int) or not 1 <= rule[x] <= 65535 for x in ("host_port", "guest_port")):
+                raise Error("TCP forwarding ports must be between 1 and 65535")
+        # A gateway shared by disconnected switches would produce partial access.
+        if len({find(key) for key in parent}) != 1:
+            raise Error("all nodes must be connected to the shared gateway")
+    if not isinstance(cfg["guests"], dict):
+        raise Error("guests must be an object")
+    macs, ips = set(), set()
+    for key, guest in cfg["guests"].items():
+        valid_name(key, "guest name")
+        fields(guest, "node mac ipv4", "guest " + key)
+        if guest.get("node") not in parent:
+            raise Error("unknown node for guest " + key)
+        mac = guest.get("mac", "")
+        if not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", mac) or int(mac[:2], 16) & 1 or int(mac.replace(":", ""), 16) == 0:
+            raise Error("guest MAC must be a nonzero unicast address")
+        mac = mac.lower()
+        if mac in macs:
+            raise Error("duplicate guest MAC")
+        macs.add(mac)
+        guest["mac"] = mac
+        if guest.get("ipv4"):
+            address = ipaddress.IPv4Interface(guest["ipv4"])
+            if address.ip in ips or address.ip in (address.network.network_address, address.network.broadcast_address):
+                raise Error("duplicate or unusable guest IP")
+            if network and (address.network != network or str(address.ip) in (str(ipaddress.IPv4Interface(gateway["address"]).ip), gateway["dns"])):
+                raise Error("guest IP conflicts with the shared network/gateway")
+            ips.add(address.ip)
+    return cfg
+
+
+def base_env():
+    env = dict(os.environ)
+    for key in ("LD_LIBRARY_PATH", "VDEPLUGIN_PATH", "LD_PRELOAD"):
+        env.pop(key, None)
+    return env
+
+
+def execute(cfg, node, argv, data=None, timeout=60):
+    spec = cfg["nodes"][node]
+    if spec.get("local"):
+        command = argv
+    else:
+        command = ["ssh", "-T"] + SSH_DEFAULTS + cfg["ssh_options"] + spec["ssh_options"] + [spec["ssh"], shlex.join(argv)]
+    result = subprocess.run(command, input=data, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=base_env(), timeout=timeout)
+    messages = [line[len(PREFIX):] for line in result.stdout.decode(errors="replace").splitlines() if line.startswith(PREFIX)]
+    if result.returncode or not messages:
+        detail = result.stderr.decode(errors="replace").strip()
+        if messages:
+            detail = json.loads(messages[-1]).get("error", detail)
+        raise Error("%s: %s" % (node, detail or "command failed (%s)" % result.returncode))
+    return json.loads(messages[-1])
+
+
+def resolve_node(cfg, node, operation="resolve", release=None, data=None):
+    spec = cfg["nodes"][node]
+    payload = {"operation": operation, "name": cfg["name"], "node": node,
+               "install_dir": spec["install_dir"], "run_dir": spec.get("run_dir")}
+    if release:
+        payload["release"] = release
+    return execute(cfg, node, [spec["python"], "-c", BOOTSTRAP, canonical(payload)], data)
+
+
+def runtime_bundle(cfg):
+    if "runtime" not in cfg:
+        raise Error("up/commands requires runtime.source")
+    source = Path(cfg["runtime"]["source"])
+    lib = cfg["runtime"].get("lib_dir")
+    if not lib:
+        found = list(source.glob("lib*/**/vdeplug/libvdeplug_slirp.so"))
+        if len(found) != 1:
+            raise Error("set runtime.lib_dir to the private VDE library directory")
+        lib = str(found[0].parent.parent.relative_to(source))
+    relative = PurePosixPath(lib)
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        raise Error("runtime.lib_dir must be a relative directory inside source")
+    files = [source / "bin/vde_switch", source / "bin/vde_plug"]
+    if not all(p.is_file() and os.access(p, os.X_OK) for p in files):
+        raise Error("runtime.source needs executable bin/vde_switch and bin/vde_plug")
+    if not (source / lib).is_dir():
+        raise Error("runtime library directory does not exist")
+    if cfg.get("gateway") and not (source / lib / "vdeplug/libvdeplug_slirp.so").is_file():
+        raise Error("the gateway requires the slirp plugin in runtime.lib_dir/vdeplug")
+    files += sorted((source / lib).rglob("*"))
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:") as archive:
+        entries = [(Path(__file__).resolve(), "virtio-netctl")]
+        entries += [(p, "runtime/" + p.relative_to(source).as_posix()) for p in files if not p.is_dir() or p.is_symlink()]
+        for path, name in entries:
+            info = archive.gettarinfo(str(path), arcname=name)
+            info.mtime = info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            if buffer.tell() + info.size > MAX_BUNDLE:
+                raise Error("runtime exceeds 64 MiB; use a curated private runtime")
+            if info.isfile():
+                with path.open("rb") as stream:
+                    archive.addfile(info, stream)
+            else:
+                archive.addfile(info)
+    data = buffer.getvalue()
+    return hashlib.sha256(data).hexdigest(), data, lib
+
+
+def process_info(pid):
+    try:
+        directory = Path("/proc") / str(int(pid))
+        values = (directory / "stat").read_text().rsplit(")", 1)[1].split()
+        if values[0] == "Z" or directory.stat().st_uid != os.getuid():
+            return None
+        return {"pid": int(pid), "start_time": values[19], "boot_id": BOOT_ID,
+                "pgid": int(values[2])}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def alive(record):
+    if not record:
+        return False
+    current = process_info(record.get("pid", 0))
+    return bool(current and all(current[x] == record.get(x) for x in ("pid", "start_time", "boot_id")))
+
+
+def stop_record(record, group=False):
+    if not alive(record):
+        return False
+    pid = record["pid"]
+    current = process_info(pid)
+    grouped = bool(current and group and record.get("pgid") == pid and current["pgid"] == pid)
+    for sig, timeout in ((signal.SIGTERM, 3), (signal.SIGKILL, 2)):
+        if not alive(record):
+            break
+        try:
+            if grouped:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+        except ProcessLookupError:
+            break
+        deadline = time.monotonic() + timeout
+        while alive(record) and time.monotonic() < deadline:
+            time.sleep(.05)
+    return True
+
+
+@contextlib.contextmanager
+def locked(path, nonblocking=False):
+    with Path(path).open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        yield
+
+
+def owned_run(payload, create=False):
+    run = Path(payload["run_dir"])
+    marker = run / "owner.json"
+    expected = {"name": payload["name"], "node": payload["node"], "uid": os.getuid()}
+    if run.exists():
+        if run.is_symlink() or run.stat().st_uid != os.getuid() or read_json(marker) != expected:
+            raise Error("run_dir is not owned by this network/node: " + str(run))
+    elif create:
+        run.mkdir(parents=True, mode=0o700)
+        run.chmod(0o700)
+        write_json(marker, expected)
+    return run
+
+
+def endpoint_records(run):
+    directory = run / "endpoints"
+    return [(p, read_json(p)) for p in directory.glob("*.json")] if directory.exists() else []
+
+
+def node_status(payload):
+    run = owned_run(payload)
+    state = read_json(run / "state.json", {})
+    desired = read_json(run / "desired.json", {})
+    manager = state.get("manager")
+    running = alive(manager)
+    units = state.get("units", {})
+    for unit in units.values():
+        unit["alive"] = alive(unit.get("process"))
+        unit["ready"] = bool(unit.get("ready") and unit["alive"])
+    incoming = {p.stem: {"alive": alive(record), "process": record} for p, record in endpoint_records(run)}
+    expected = desired.get("incoming", [])
+    fresh = time.time() - state.get("updated", 0) < 5
+    infrastructure_ready = bool(running and fresh and units and all(u["ready"] for u in units.values())
+                                and all(incoming.get(key, {}).get("alive") for key in expected))
+    ready = infrastructure_ready and not state.get("needs_device_reconnect")
+    return {"node": payload["node"], "run_dir": str(run), "switch": str(run / "sw"),
+            "manager": manager, "running": running, "ready": ready, "infrastructure_ready": infrastructure_ready,
+            "heartbeat_fresh": fresh, "needs_device_reconnect": state.get("needs_device_reconnect", False),
+            "units": units, "incoming": incoming, "expected_incoming": expected,
+            "error": state.get("error"), "state": "running" if running else "stopped"}
+
+
+def reap_retired_sockets(run):
+    for path in run.glob(".retired-switch-*"):
+        try:
+            shutil.rmtree(path)
+        except OSError as error:
+            # NFS keeps an unlinked, open UNIX socket as a busy .nfs file.
+            # Attached device processes own those FDs and must not be killed.
+            if error.errno not in (errno.EBUSY, errno.ENOTEMPTY, errno.ENOENT):
+                raise
+
+
+def retire_switch_sockets(run):
+    paths = [run / name for name in ("sw", "management.sock")
+             if (run / name).exists() or (run / name).is_symlink()]
+    if paths:
+        retired = run / (".retired-switch-%s" % time.time_ns())
+        retired.mkdir(mode=0o700)
+        for path in paths:
+            path.rename(retired / path.name)
+    reap_retired_sockets(run)
+
+
+def stop_node(payload):
+    run = owned_run(payload)
+    if not run.exists():
+        return {"stopped": True, "already_stopped": True}
+    with locked(run / "control.lock"):
+        state = read_json(run / "state.json", {})
+        was_running = alive(state.get("manager"))
+        stop_record(state.get("manager"))
+        # A manager killed with SIGKILL cannot run its finally block.
+        for unit in state.get("units", {}).values():
+            stop_record(unit.get("process"), group=True)
+        for path, record in endpoint_records(run):
+            stop_record(record)
+        remaining = [unit["process"] for unit in state.get("units", {}).values() if alive(unit.get("process"))]
+        remaining += [record for _, record in endpoint_records(run) if alive(record)]
+        if alive(state.get("manager")) or remaining:
+            raise Error("owned processes failed to stop; keep the run directory for inspection")
+        retire_switch_sockets(run)
+        return {"stopped": True, "already_stopped": not was_running}
+
+
+def start_node(payload):
+    run = owned_run(payload, create=True)
+    with locked(run / "control.lock"):
+        previous = read_json(run / "desired.json")
+        state = read_json(run / "state.json", {})
+        if alive(state.get("manager")):
+            if previous != payload:
+                raise Error("active network configuration changed; down the network before applying it")
+            publish_network(payload, run)
+            return {"started": False, "manager": state["manager"]}
+        for unit in state.get("units", {}).values():
+            stop_record(unit.get("process"), group=True)
+        for _, record in endpoint_records(run):
+            stop_record(record)
+        write_json(run / "desired.json", payload)
+        publish_network(payload, run)
+        with (run / "supervisor.log").open("ab") as log:
+            child = subprocess.Popen([sys.executable, payload["entry"], "_supervise", str(run)],
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                     start_new_session=True, close_fds=True, env=base_env())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = read_json(run / "state.json", {})
+            if state.get("manager", {}).get("pid") == child.pid and alive(state["manager"]):
+                return {"started": True, "manager": state["manager"]}
+            if child.poll() is not None:
+                raise Error("supervisor exited; inspect " + str(run / "supervisor.log"))
+            time.sleep(.05)
+        stop_record(process_info(child.pid))
+        raise Error("supervisor startup timed out")
+
+
+def vde_environment(desired):
+    root = Path(desired["release_dir"]) / "runtime"
+    lib = str(root / desired["lib_dir"])
+    return {"LD_LIBRARY_PATH": lib, "VDEPLUGIN_PATH": lib + "/vdeplug"}
+
+
+def unit_specs(desired):
+    run = Path(desired["run_dir"])
+    binary = Path(desired["release_dir"]) / "runtime/bin"
+    env = vde_environment(desired)
+    units = {"switch": {"argv": [str(binary / "vde_switch"), "-s", str(run / "sw"),
+                                  "-f", "/dev/null", "-M", str(run / "management.sock")], "env": env}}
+    gateway = desired.get("gateway")
+    if gateway:
+        url = "slirp:///v4/addr='%s'/dhcp=%s/vnameserver=%s/hostname=%s/verbose" % (
+            gateway["address"], gateway["dhcp_start"], gateway["dns"], desired["name"])
+        forwards = gateway.get("tcp_forwards", [])
+        if forwards:
+            url += "/tcpfwd=" + ",".join("%s:%s:%s:%s" % (rule.get("bind", "127.0.0.1"), rule["host_port"], rule["guest_ip"], rule["guest_port"]) for rule in forwards)
+        units["gateway"] = {"argv": [str(binary / "vde_plug"), str(run / "sw"), url], "env": env}
+    for link in desired["outgoing"]:
+        argv = [str(binary / "vde_plug"), "--", str(run / "sw")]
+        if link["local"]:
+            argv += [link["run_dir"] + "/sw"]
+        else:
+            remote = shlex.join([link["python"], link["entry"], "_endpoint", link["run_dir"], link["id"], desired["signature"]])
+            # The private VDE library path must not leak into the host SSH binary.
+            argv += ["=", "env", "-u", "LD_LIBRARY_PATH", "-u", "VDEPLUGIN_PATH", "-u", "LD_PRELOAD",
+                     "ssh", "-T"] + SSH_DEFAULTS + link["ssh_options"] + [link["ssh"], remote]
+        units["link-" + link["id"]] = {"argv": argv, "env": env}
+    return units
+
+
+def child_setup(parent):
+    # Supervisors are deliberately single-threaded: preexec_fn is unsafe in
+    # a multithreaded launcher. Linux PDEATHSIG bounds orphaned unit leaders.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != parent:
+        os._exit(127)
+
+
+def supervise(run):
+    desired = read_json(run / "desired.json")
+    with locked(run / "supervisor.lock", nonblocking=True):
+        previous = read_json(run / "state.json", {})
+        interrupted = bool(previous.get("units", {}).get("switch", {}).get("ever_ready") and
+                           (not previous.get("stopped") or previous.get("error")))
+        state = {"manager": process_info(os.getpid()), "units": {},
+                 "needs_device_reconnect": interrupted}
+        specs = unit_specs(desired)
+        processes = {}
+        retry = {}
+        last_reap = 0
+        stopping = [False]
+        signal.signal(signal.SIGTERM, lambda *_: stopping.__setitem__(0, True))
+        signal.signal(signal.SIGINT, lambda *_: stopping.__setitem__(0, True))
+
+        def stop_units(names):
+            for name in names:
+                record = state["units"].get(name, {}).get("process")
+                stop_record(record, group=True)
+                proc = processes.pop(name, None)
+                if proc:
+                    if proc.stdin:
+                        proc.stdin.close()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=1)
+                if name in state["units"]:
+                    state["units"][name]["ready"] = False
+
+        try:
+            while not stopping[0]:
+                now = time.monotonic()
+                for name, spec in specs.items():
+                    proc = processes.get(name)
+                    unit = state["units"].setdefault(name, dict(spec, restarts=0, ready=False))
+                    if proc and proc.poll() is not None:
+                        unit["exit_code"] = proc.returncode
+                        unit["ready"] = False
+                        if proc.stdin:
+                            proc.stdin.close()
+                        processes.pop(name)
+                        failures = unit.get("failures", 0) + 1
+                        unit["failures"] = failures
+                        retry[name] = now + min(15, 2 ** min(failures - 1, 4))
+                        if name == "switch":
+                            if unit.get("ever_ready"):
+                                state["needs_device_reconnect"] = True
+                            stop_units([key for key in processes if key != "switch"])
+                            for _, record in endpoint_records(run):
+                                stop_record(record)
+                    if name not in processes and now >= retry.get(name, 0):
+                        if name != "switch" and not state["units"].get("switch", {}).get("ready"):
+                            continue
+                        if name == "switch":
+                            retire_switch_sockets(run)
+                        env = base_env()
+                        env.update(spec["env"])
+                        parent = os.getpid()
+                        with (run / (name + ".log")).open("ab") as log:
+                            proc = subprocess.Popen(spec["argv"], stdin=subprocess.PIPE if name == "switch" else subprocess.DEVNULL,
+                                                    stdout=log, stderr=subprocess.STDOUT, env=env,
+                                                    start_new_session=True, close_fds=True,
+                                                    preexec_fn=lambda: child_setup(parent))
+                        processes[name] = proc
+                        unit["process"] = process_info(proc.pid)
+                        unit["started"] = time.time()
+                        unit["starts"] = unit.get("starts", 0) + 1
+                        unit["restarts"] = unit["starts"] - 1
+                        unit["ready"] = False
+                    proc = processes.get(name)
+                    if proc and proc.poll() is None:
+                        unit["ready"] = bool(unit.get("process") and
+                                             ((run / "sw/ctl").is_socket() if name == "switch" else time.time() - unit["started"] > .5))
+                        if unit["ready"]:
+                            unit["ever_ready"] = True
+                acknowledgement = run / "ack-reconnect"
+                if acknowledgement.exists():
+                    state["needs_device_reconnect"] = False
+                    acknowledgement.unlink()
+                if now - last_reap > 5:
+                    reap_retired_sockets(run)
+                    last_reap = now
+                state["updated"] = time.time()
+                write_json(run / "state.json", state)
+                time.sleep(.2)
+        except Exception as error:
+            state["error"] = str(error)
+            traceback.print_exc()
+        finally:
+            stop_units(list(reversed(specs)))
+            for _, record in endpoint_records(run):
+                stop_record(record)
+            retire_switch_sockets(run)
+            state["updated"] = time.time()
+            state["stopped"] = True
+            write_json(run / "state.json", state)
+
+
+def endpoint(run, link_id, signature):
+    desired = read_json(run / "desired.json")
+    if not desired or signature != desired["signature"] or link_id not in desired["incoming"]:
+        raise Error("endpoint does not belong to the running network")
+    state = read_json(run / "state.json", {})
+    if not alive(state.get("manager")) or not (run / "sw/ctl").is_socket():
+        raise Error("remote switch is not ready")
+    folder = run / "endpoints"
+    folder.mkdir(exist_ok=True, mode=0o700)
+    with locked(folder / (link_id + ".lock")):
+        filename = folder / (link_id + ".json")
+        stop_record(read_json(filename))
+        record = process_info(os.getpid())
+        write_json(filename, record)
+        env = base_env()
+        env.update(vde_environment(desired))
+        command = [str(Path(desired["release_dir"]) / "runtime/bin/vde_plug"), str(run / "sw")]
+        os.execve(command[0], command, env)
+
+
+def agent(operation, payload):
+    if operation == "start":
+        return start_node(payload)
+    if operation == "stop":
+        return stop_node(payload)
+    if operation == "status":
+        return node_status(payload)
+    if operation == "ack-reconnect":
+        run = owned_run(payload)
+        if not alive(read_json(run / "state.json", {}).get("manager")):
+            raise Error("network supervisor is not running")
+        (run / "ack-reconnect").touch(mode=0o600)
+        return {"acknowledged": True}
+    raise Error("unknown agent operation")
+
+
+def plan(cfg, resolved, release, lib):
+    infrastructure = {key: value for key, value in cfg.items() if key != "guests"}
+    signature = hashlib.sha256(canonical(dict(infrastructure, release=release)).encode()).hexdigest()
+    desired = {}
+    seen = set()
+    prefixes = set()
+    for key, info in resolved.items():
+        # Two local nodes cannot share a run directory. Remote nodes may use
+        # identical paths because their UNIX sockets live on different hosts.
+        if cfg["nodes"][key].get("local"):
+            if info["run_dir"] in seen:
+                raise Error("local nodes need distinct run_dir values")
+            seen.add(info["run_dir"])
+        root = str(Path(info["install_dir"]) / "releases" / release)
+        digest = hashlib.sha256((cfg["name"] + "\0" + key).encode()).digest()
+        prefix = "02:" + ":".join("%02x" % byte for byte in digest[:3])
+        if prefix in prefixes:
+            raise Error("node MAC prefixes collide; choose a different node name")
+        prefixes.add(prefix)
+        gateway = cfg.get("gateway") or {}
+        attachment = {"mac_prefix": prefix, "address_mode": "dhcp" if gateway else "none",
+                      "subnet": str(ipaddress.IPv4Interface(gateway["address"]).network) if gateway else "",
+                      "gateway": str(ipaddress.IPv4Interface(gateway["address"]).ip) if gateway else "",
+                      "dns": gateway.get("dns", ""), "dhcp_start": gateway.get("dhcp_start", "")}
+        desired[key] = {"name": cfg["name"], "node": key, "run_dir": info["run_dir"],
+                        "release_dir": root, "entry": root + "/virtio-netctl", "lib_dir": lib,
+                        "signature": signature, "incoming": [], "outgoing": [], "gateway": None,
+                        "attachment": attachment}
+        if (cfg.get("gateway") or {}).get("node") == key:
+            desired[key]["gateway"] = cfg["gateway"]
+    for link in cfg["links"]:
+        left, right = link["from"], link["to"]
+        identifier = left + "--" + right
+        target = cfg["nodes"][right]
+        local = cfg["nodes"][left].get("local") and target.get("local")
+        if target.get("local") and not local:
+            raise Error("a remote link initiator needs an SSH target for its peer; reverse this edge")
+        desired[left]["outgoing"].append({"id": identifier, "local": bool(local),
+                                          "run_dir": resolved[right]["run_dir"], "entry": desired[right]["entry"],
+                                          "python": target["python"], "ssh": target.get("ssh"),
+                                          "ssh_options": cfg["ssh_options"] + target["ssh_options"]})
+        if not local:
+            desired[right]["incoming"].append(identifier)
+    return desired
+
+
+def call_agent(cfg, node, info, operation, payload=None):
+    entry = info.get("entry")
+    if not entry:
+        if operation in ("status", "stop"):
+            return {"node": node, "running": False, "ready": False, "state": "stopped", "stopped": True}
+        raise Error(node + ": no deployed entry point")
+    args = payload or {"name": cfg["name"], "node": node, "run_dir": info["run_dir"]}
+    return execute(cfg, node, [cfg["nodes"][node]["python"], entry, "_agent", operation, canonical(args)])
+
+
+def collect(cfg, resolved):
+    result = {}
+    for key in cfg["nodes"]:
+        try:
+            info = resolve_node(cfg, key)
+            resolved[key] = info
+            result[key] = call_agent(cfg, key, info, "status")
+        except (Error, subprocess.TimeoutExpired) as error:
+            result[key] = {"node": key, "ready": False, "error": str(error)}
+    return {"name": cfg["name"], "ready": all(r["ready"] for r in result.values()), "nodes": result,
+            "scope": "process/socket readiness and recorded reconnect requirements; guest traffic is not probed"}
+
+
+def controller(args):
+    cfg = load_config(args.config)
+    resolved = {}
+    if args.command == "status":
+        result = collect(cfg, resolved)
+        return result, 0 if result["ready"] else 1
+    if args.command in ("down", "ack-reconnect"):
+        if args.node and args.node not in cfg["nodes"]:
+            raise Error("unknown node")
+        result = {}
+        for key in cfg["nodes"]:
+            if args.node and key != args.node:
+                continue
+            try:
+                info = resolve_node(cfg, key)
+                result[key] = call_agent(cfg, key, info, "stop" if args.command == "down" else args.command)
+            except (Error, subprocess.TimeoutExpired) as error:
+                result[key] = {"error": str(error)}
+        return {"name": cfg["name"], "nodes": result}, 1 if any("error" in x for x in result.values()) else 0
+    if args.command == "env":
+        if args.guest not in cfg["guests"]:
+            raise Error("unknown guest")
+        guest = cfg["guests"][args.guest]
+        info = resolve_node(cfg, guest["node"])
+        gateway = cfg.get("gateway") or {}
+        values = {"VIRTIO_NET_VDE_URL": info["run_dir"] + "/sw", "VIRTIO_NET_MAC": guest["mac"],
+                  "VIRTIO_NET_IPV4": guest.get("ipv4", ""), "VIRTIO_NET_GATEWAY": str(ipaddress.IPv4Interface(gateway["address"]).ip) if gateway else "",
+                  "VIRTIO_NET_DNS": gateway.get("dns", "")}
+        values["VIRTIO_NET_QEMU_MACHINE"] = "my-virtio-net=on,my-virtio-devices=net,my-virtio-net-backend=vde,my-virtio-net-vde-url=%s,my-virtio-net-mac=%s" % (values["VIRTIO_NET_VDE_URL"], values["VIRTIO_NET_MAC"])
+        return values, 0
+    release, data, lib = runtime_bundle(cfg)
+    resolved = {key: resolve_node(cfg, key) for key in cfg["nodes"]}
+    desired = plan(cfg, resolved, release, lib)
+    if args.command == "commands":
+        return {"name": cfg["name"], "release": release,
+                "nodes": {key: {"run_dir": value["run_dir"], "units": unit_specs(value)} for key, value in desired.items()}}, 0
+    started = []
+    try:
+        for key in cfg["nodes"]:
+            resolve_node(cfg, key, "install", release, data)
+        for key, value in desired.items():
+            resolved[key]["entry"] = value["entry"]
+            response = call_agent(cfg, key, resolved[key], "start", value)
+            if response["started"]:
+                started.append(key)
+            print("%s: %s" % (key, "started" if response["started"] else "reused"), file=sys.stderr)
+        deadline = time.monotonic() + cfg["ready_timeout"]
+        while time.monotonic() < deadline:
+            result = collect(cfg, resolved)
+            if result["ready"]:
+                return result, 0
+            if all(v.get("infrastructure_ready") for v in result["nodes"].values()):
+                # Recovered infrastructure must stay available while the user
+                # reconnects device backends; this is not a startup rollback.
+                return result, 1
+            time.sleep(.5)
+        raise Error("network did not become ready; inspect status --json and per-unit logs")
+    except BaseException:
+        for key in reversed(started):
+            try:
+                call_agent(cfg, key, resolved[key], "stop")
+            except Exception as error:
+                print("rollback %s: %s" % (key, error), file=sys.stderr)
+        raise
+
+
+def publish_network(payload, run):
+    """Publish local attachment metadata, not a second readiness snapshot."""
+    document = dict(payload["attachment"], version=1, network=payload["name"],
+                    node=payload["node"], uid=os.getuid(), host_id=HOST_ID,
+                    run_dir=str(run), vde_url=str(run / "sw"),
+                    management_socket=str(run / "management.sock"))
+    write_json(run / "network.json", document)
+    entry = run / "virtio-netctl"
+    if entry.is_symlink():
+        if os.readlink(entry) == payload["entry"]:
+            return
+        entry.unlink()
+    elif entry.exists():
+        raise Error("refusing to replace a non-symlink node entry point: " + str(entry))
+    entry.symlink_to(payload["entry"])
+
+
+def local_network(network, node=None):
+    """Resolve a local descriptor without controller configuration or SSH."""
+    explicit = "/" in network or network.endswith(".json")
+    if explicit:
+        candidates = [Path(network).expanduser().absolute()]
+    else:
+        valid_name(network, "network name")
+        candidates = list((Path.home() / ".my-virtio-net" / network).glob("*/network.json"))
+    matches = []
+    for path in candidates:
+        try:
+            document = read_json(path)
+        except PermissionError:
+            if explicit:
+                raise
+            continue
+        if not document or document.get("version") != 1:
+            if explicit:
+                raise Error("missing or unsupported network descriptor: " + str(path))
+            continue
+        if node and document.get("node") != node:
+            continue
+        if document.get("uid") != os.getuid() or document.get("host_id") != HOST_ID:
+            if explicit:
+                raise Error("network descriptor belongs to another host or user")
+            continue
+        valid_name(document.get("network"), "network name")
+        valid_name(document.get("node"), "node name")
+        if not explicit and document["network"] != network:
+            raise Error("network descriptor name mismatch")
+        run = Path(document["run_dir"])
+        if path.parent != run or document.get("vde_url") != str(run / "sw") or document.get("management_socket") != str(run / "management.sock"):
+            raise Error("network descriptor paths do not match its runtime directory")
+        owned_run({"run_dir": str(run), "name": document["network"], "node": document["node"]})
+        if not re.fullmatch(r"02(?::[0-9a-f]{2}){3}", document.get("mac_prefix", "")):
+            raise Error("invalid node MAC allocation prefix")
+        matches.append(document)
+    if not matches:
+        raise Error("no local network descriptor; deploy the network first or pass --network /path/network.json")
+    if len(matches) != 1:
+        raise Error("multiple local nodes match this network; specify --node")
+    return matches[0]
+
+
+def ep_directory(network):
+    return Path(network["run_dir"]) / "eps"
+
+
+def read_ep(network, name):
+    valid_name(name, "EP name")
+    path = ep_directory(network) / (name + ".json")
+    value = read_json(path)
+    if not value:
+        raise Error("unknown EP: " + name)
+    if (value.get("version") != 1 or value.get("name") != name or
+            value.get("network") != network["network"] or value.get("node") != network["node"] or
+            not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", value.get("mac", ""))):
+        raise Error("invalid EP record: " + str(path))
+    valid_name(value.get("kind"), "EP kind")
+    return value
+
+
+def list_eps(network):
+    return [read_ep(network, path.stem) for path in sorted(ep_directory(network).glob("*.json"))]
+
+
+def create_ep(network, name, kind):
+    valid_name(name, "EP name")
+    valid_name(kind, "EP kind")
+    run = Path(network["run_dir"])
+    with locked(run / "eps.lock"):
+        directory = ep_directory(network)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / (name + ".json")
+        if path.exists():
+            value = read_ep(network, name)
+            if value["kind"] != kind:
+                raise Error("EP already exists with a different kind")
+            return dict(value, created=False)
+        allocator = run / "mac-allocator.json"
+        sequence = read_json(allocator, {}).get("next", 1)
+        used = {value["mac"] for value in list_eps(network)}
+        while sequence <= 65535:
+            mac = "%s:%02x:%02x" % (network["mac_prefix"], sequence >> 8, sequence & 255)
+            sequence += 1
+            if mac not in used:
+                break
+        else:
+            raise Error("node MAC allocation space is exhausted")
+        # Persist the counter first: interruption may skip an address but cannot reuse it.
+        write_json(allocator, {"next": sequence})
+        value = {"version": 1, "network": network["network"], "node": network["node"],
+                 "name": name, "kind": kind, "mac": mac}
+        write_json(path, value)
+        return dict(value, created=True)
+
+
+def ep_environment(network, ep):
+    values = {"VIRTIO_NET_BACKEND": "vde", "VIRTIO_NET_NETWORK": network["network"],
+              "VIRTIO_NET_NODE": network["node"], "VIRTIO_NET_EP": ep["name"],
+              "VIRTIO_NET_VDE_URL": network["vde_url"], "VIRTIO_NET_MAC": ep["mac"],
+              "VIRTIO_NET_ADDRESS_MODE": network["address_mode"], "VIRTIO_NET_IPV4": "",
+              "VIRTIO_NET_GATEWAY": network["gateway"], "VIRTIO_NET_DNS": network["dns"]}
+    values["VIRTIO_NET_QEMU_MACHINE"] = (
+        "my-virtio-net=on,my-virtio-net-backend=vde,my-virtio-net-vde-url=%s,my-virtio-net-mac=%s"
+        % (network["vde_url"], ep["mac"]))
+    return values
+
+
+def management_command(network, command):
+    deadline = time.monotonic() + 3
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+        stream.settimeout(3)
+        stream.connect(network["management_socket"])
+
+        def receive_prompt():
+            data = bytearray()
+            while not data.endswith(b"\nvde$ "):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or len(data) > 4 * 1024 * 1024:
+                    raise Error("incomplete switch management response")
+                stream.settimeout(remaining)
+                chunk = stream.recv(65536)
+                if not chunk:
+                    raise Error("switch management connection closed")
+                data.extend(chunk)
+            return data.decode(errors="replace")
+
+        receive_prompt()
+        stream.sendall(command.encode() + b"\n")
+        response = receive_prompt()
+        if not re.search(r"^1000 Success\r?$", response, re.MULTILINE):
+            raise Error("switch management command failed")
+        return response
+
+
+def parse_connections(response):
+    connections = []
+    port = None
+    for line in response.splitlines():
+        match = re.match(r"Port (\d+) ", line)
+        if match:
+            port = int(match[1])
+        match = re.match(r"\s+-- endpoint ID (\d+) module .*?: (.*)", line)
+        if match and port is not None:
+            description = match[2]
+            if not description.startswith("my-virtio-net"):
+                continue
+            mac = re.search(r"\bmac=((?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})(?:\s|$)", description)
+            pid = re.search(r"\bPID=(\d+)(?:\s|$)", description)
+            connections.append({"port": port, "endpoint": int(match[1]),
+                                "mac": mac[1].lower() if mac else None,
+                                "pid": int(pid[1]) if pid else None,
+                                "description": description})
+    return connections
+
+
+def ep_snapshot(network):
+    records = list_eps(network)
+    connections, error = [], None
+    try:
+        connections = parse_connections(management_command(network, "port/print"))
+        network_state = "available"
+    except (Error, OSError) as failure:
+        error = str(failure)
+        run = Path(network["run_dir"])
+        state = read_json(run / "state.json", {})
+        switch = state.get("units", {}).get("switch", {}).get("process")
+        network_state = "down" if not alive(state.get("manager")) and not alive(switch) and not (run / "sw/ctl").exists() else "unknown"
+    unidentified = [value for value in connections if value["mac"] is None]
+    known = {value["mac"] for value in records}
+    result = []
+    for record in records:
+        attached = [value for value in connections if value["mac"] == record["mac"]]
+        if len(attached) > 1:
+            status = "conflict"
+        elif attached:
+            status = "connected"
+        elif network_state == "down":
+            status = "network-down"
+        elif network_state == "unknown" or unidentified:
+            status = "unknown"
+        else:
+            status = "offline"
+        result.append(dict(record, state=status, connections=attached, ipv4=None))
+    return {"network": network["network"], "node": network["node"], "network_state": network_state,
+            "eps": result, "error": error,
+            "unidentified_connections": [value for value in connections if value["mac"] not in known],
+            "scope": "local VDE backend connections; guest DHCP leases and reachability are not inferred"}
+
+
+GUEST_DHCP_SCRIPT = r'''# Run this output inside the guest, not on the host.
+(
+set -eu
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+iface=__INTERFACE__
+command -v udhcpc >/dev/null 2>&1 || { echo "udhcpc is required in this guest" >&2; exit 1; }
+command -v ip >/dev/null 2>&1 || { echo "ip is required in this guest" >&2; exit 1; }
+mkdir -p /run/my-virtio-net
+hook=/run/my-virtio-net/dhcp-$iface.sh
+pidfile=/run/my-virtio-net/dhcp-$iface.pid
+boundfile=/run/my-virtio-net/dhcp-$iface.bound
+active_pid=
+if [ -s "$pidfile" ]; then
+    read -r pid < "$pidfile"
+    case "$pid" in ''|*[!0-9]*) echo "Invalid DHCP client PID file" >&2; exit 1;; esac
+    if kill -0 "$pid" 2>/dev/null; then
+        if tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fx "$hook" >/dev/null; then
+            active_pid=$pid
+        else
+            echo "PID file belongs to another process; inspect $pidfile" >&2
+            exit 1
+        fi
+    fi
+fi
+umask 077
+cat > "$hook" <<'VIRTIO_NET_DHCP_HOOK'
+#!/bin/sh
+set -eu
+configured_dns=__DNS__
+boundfile=/run/my-virtio-net/dhcp-$interface.bound
+case "$1" in
+    deconfig)
+        rm -f "$boundfile"
+        ip -4 addr flush dev "$interface" scope global
+        ;;
+    bound|renew)
+        prefix=0
+        old_ifs=$IFS
+        IFS=.
+        for octet in $subnet; do
+            case "$octet" in
+                255) bits=8;; 254) bits=7;; 252) bits=6;; 248) bits=5;;
+                240) bits=4;; 224) bits=3;; 192) bits=2;; 128) bits=1;; 0) bits=0;;
+                *) echo "Invalid DHCP subnet mask" >&2; exit 1;;
+            esac
+            prefix=$((prefix + bits))
+        done
+        IFS=$old_ifs
+        ip -4 addr flush dev "$interface" scope global
+        ip addr add "$ip/$prefix" dev "$interface"
+        for gateway in $router; do
+            ip route replace default via "$gateway" dev "$interface"
+            break
+        done
+        : > /etc/resolv.conf
+        servers=$dns
+        if [ -n "$configured_dns" ]; then servers=$configured_dns; fi
+        for server in $servers; do
+            printf 'nameserver %s\n' "$server" >> /etc/resolv.conf
+        done
+        printf '%s\n' "$ip" > "$boundfile"
+        ;;
+esac
+VIRTIO_NET_DHCP_HOOK
+chmod 700 "$hook"
+ip link set lo up
+ip link set "$iface" up
+rm -f "$boundfile"
+if [ -n "$active_pid" ]; then
+    echo "DHCP client already running for $iface; requesting renewal"
+    kill -USR1 "$active_pid"
+else
+    udhcpc -i "$iface" -s "$hook" -p "$pidfile" -t 5 -T 3 -n
+fi
+attempt=0
+while [ ! -s "$boundfile" ] && [ "$attempt" -lt 20 ]; do
+    sleep 1
+    attempt=$((attempt + 1))
+done
+[ -s "$boundfile" ] || { echo "DHCP lease setup did not complete" >&2; exit 1; }
+ip -4 addr show dev "$iface"
+ip route
+)
+'''
+
+
+def guest_dhcp_script(network, interface, dns=None):
+    if network["address_mode"] != "dhcp":
+        raise Error("this network has no shared DHCP gateway")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}", interface):
+        raise Error("invalid guest network interface")
+    servers = [str(ipaddress.IPv4Address(value)) for value in (dns or [])]
+    return (GUEST_DHCP_SCRIPT.replace("__INTERFACE__", shlex.quote(interface))
+            .replace("__DNS__", shlex.quote(" ".join(servers))))
+
+
+def ep_controller(args):
+    network = local_network(args.network, args.node)
+    if args.ep_command == "create":
+        return create_ep(network, args.name, args.kind), 0
+    if args.ep_command == "env":
+        ep = read_ep(network, args.name)
+        if args.guest_script:
+            return {"script": guest_dhcp_script(network, args.interface, args.dns)}, 0
+        if args.dns:
+            raise Error("--dns requires --guest-script")
+        return ep_environment(network, ep), 0
+    if args.ep_command == "remove":
+        run = Path(network["run_dir"])
+        with locked(run / "eps.lock"):
+            read_ep(network, args.name)
+            status = next(value for value in ep_snapshot(network)["eps"] if value["name"] == args.name)
+            if status["state"] not in ("offline", "network-down"):
+                raise Error("EP must be confirmed disconnected before removal: " + status["state"])
+            (ep_directory(network) / (args.name + ".json")).unlink()
+        return {"removed": args.name}, 0
+    snapshot = ep_snapshot(network)
+    if args.ep_command == "status":
+        read_ep(network, args.name)
+        value = next(value for value in snapshot["eps"] if value["name"] == args.name)
+        return dict(snapshot, eps=[value]), 0 if value["state"] == "connected" else 1
+    return snapshot, 0
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "_supervise":
+        supervise(Path(sys.argv[2]))
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "_endpoint":
+        endpoint(Path(sys.argv[2]), sys.argv[3], sys.argv[4])
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "_agent":
+        try:
+            print(PREFIX + json.dumps(agent(sys.argv[2], json.loads(sys.argv[3]))))
+            return 0
+        except Exception as error:
+            print(PREFIX + json.dumps({"error": str(error)}))
+            return 1
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("up", "status", "commands", "down", "env", "ack-reconnect"):
+        sub = commands.add_parser(name)
+        sub.add_argument("config", help="network JSON configuration")
+        sub.add_argument("--json", action="store_true", help="machine-readable output")
+        if name in ("down", "ack-reconnect"):
+            sub.add_argument("--node", help="operate on one configured node")
+        if name == "env":
+            sub.add_argument("--guest", required=True)
+    ep = commands.add_parser("ep", help="manage node-local endpoint identities and connections")
+    operations = ep.add_subparsers(dest="ep_command", required=True)
+    for name in ("create", "env", "list", "status", "remove"):
+        sub = operations.add_parser(name)
+        sub.add_argument("--network", required=True, help="network name or path to network.json")
+        sub.add_argument("--node", help="select one of multiple local nodes")
+        sub.add_argument("--json", action="store_true", help="machine-readable output")
+        if name != "list":
+            sub.add_argument("--name", required=True, help="EP name")
+        if name == "create":
+            sub.add_argument("--kind", default="qemu", help="platform label; no process is launched")
+        if name == "env":
+            sub.add_argument("--guest-script", action="store_true", help="print DHCP setup to run inside the guest")
+            sub.add_argument("--interface", default="eth0", help="guest interface for DHCP setup")
+            sub.add_argument("--dns", action="append", default=[], metavar="IP",
+                             help="override guest DHCP DNS (repeatable; requires --guest-script)")
+    args = parser.parse_args()
+    try:
+        result, code = ep_controller(args) if args.command == "ep" else controller(args)
+    except (Error, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
+        if args.json:
+            print(json.dumps({"error": str(error)}))
+        else:
+            print("virtio-netctl: " + str(error), file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2))
+    elif args.command == "ep" and args.ep_command == "env" and args.guest_script:
+        print(result["script"], end="")
+    elif args.command == "env" or (args.command == "ep" and args.ep_command == "env"):
+        for key, value in result.items():
+            print("export %s=%s" % (key, shlex.quote(value)))
+    elif args.command == "commands":
+        for key, node in result["nodes"].items():
+            print("# node %s; run directory %s" % (key, node["run_dir"]))
+            for name, unit in node["units"].items():
+                print("# " + name)
+                print(shlex.join(["env"] + ["%s=%s" % item for item in unit["env"].items()] + unit["argv"]))
+    elif args.command in ("up", "status"):
+        print("%s: %s" % (result["name"], "READY" if result["ready"] else "NOT READY"))
+        for key, node in result["nodes"].items():
+            print("  %s: %s%s" % (key, "ready" if node["ready"] else node.get("state", "unreachable"),
+                                       " (device backends need reconnect)" if node.get("needs_device_reconnect") else ""))
+            if node.get("error"):
+                print("    " + node["error"])
+    else:
+        print(json.dumps(result, indent=2))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

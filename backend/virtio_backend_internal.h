@@ -138,6 +138,9 @@ int virtio_backend_blk_create(struct virtio_backend *backend,
 int virtio_backend_net_create(struct virtio_backend *backend,
 			      const struct virtio_backend_config *config);
 
+int virtio_backend_net_vde_create(struct virtio_backend *backend,
+				  const struct virtio_backend_config *config);
+
 int virtio_backend_console_create(struct virtio_backend *backend,
 				  const struct virtio_backend_config *config);
 

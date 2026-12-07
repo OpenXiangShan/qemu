@@ -732,6 +732,10 @@ int virtio_backend_net_create(struct virtio_backend *backend,
 	struct virtio_backend_net *net;
 	int ret;
 
+	if (config->u.net.backend == VIRTIO_BACKEND_NET_VDE)
+		return virtio_backend_net_vde_create(backend, config);
+	if (config->u.net.backend != VIRTIO_BACKEND_NET_SLIRP)
+		return -EINVAL;
 	net = calloc(1, sizeof(*net));
 	if (!net)
 		return -ENOMEM;
