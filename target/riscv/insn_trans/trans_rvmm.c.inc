@@ -21,24 +21,18 @@ static bool do_msettile(DisasContext *s, TCGv val, MTileSel which)
         return false;
     }
 
-    TCGv t = temp_new(s);
-    /* Conservative mask: immediate is uimm10; rs1-form might supply wider,
-     * but architecturally tile sizes are bounded. Keeping low 10 bits is safe.
-     */
-    tcg_gen_andi_tl(t, val, 0x3ff);
-
     switch (which) {
     case MTILE_M:
-        tcg_gen_mov_tl(mtilem, t);
-        gen_helper_msettilem(tcg_env, t);
+        tcg_gen_mov_tl(mtilem, val);
+        gen_helper_msettilem(tcg_env, val);
         break;
     case MTILE_N:
-        tcg_gen_mov_tl(mtilen, t);
-        gen_helper_msettilen(tcg_env, t);
+        tcg_gen_mov_tl(mtilen, val);
+        gen_helper_msettilen(tcg_env, val);
         break;
     case MTILE_K:
-        tcg_gen_mov_tl(mtilek, t);
-        gen_helper_msettilek(tcg_env, t);
+        tcg_gen_mov_tl(mtilek, val);
+        gen_helper_msettilek(tcg_env, val);
         break;
     default:
         g_assert_not_reached();
