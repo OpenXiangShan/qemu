@@ -1282,6 +1282,9 @@ DEF_HELPER_5(vsm4k_vi, void, ptr, ptr, i32, env, i32)
 DEF_HELPER_4(vsm4r_vv, void, ptr, ptr, env, i32)
 DEF_HELPER_4(vsm4r_vs, void, ptr, ptr, env, i32)
 
+/* Matrix configuration helpers */
+DEF_HELPER_3(msetcfg, void, env, i32, tl)
+
 /* Matrix v0.6 functions */
 DEF_HELPER_2(msettilek, void, env, tl)
 DEF_HELPER_2(msettilem, void, env, tl)

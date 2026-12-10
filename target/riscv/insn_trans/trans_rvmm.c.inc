@@ -100,8 +100,7 @@ static bool trans_msetcfg(DisasContext *s, arg_r2 *a)
     }
 
     TCGv src = get_gpr(s, a->rs1, EXT_NONE);
-    tcg_gen_st_tl(src, tcg_env,
-                  offsetof(CPURISCVState, mcfg) + a->rd * sizeof(target_ulong));
+    gen_helper_msetcfg(tcg_env, tcg_constant_i32(a->rd), src);
 
     gen_update_pc(s, s->cur_insn_len);
     lookup_and_goto_ptr(s);
