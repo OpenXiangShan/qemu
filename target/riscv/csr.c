@@ -1748,6 +1748,9 @@ static RISCVException write_mstatus(CPURISCVState *env, int csrno,
     if (riscv_has_ext(env, RVV)) {
         mask |= MSTATUS_VS;
     }
+    if (riscv_cpu_cfg(env)->ext_matrix) {
+        mask |= MSTATUS_MS;
+    }
 
     if (xl != MXL_RV32 || env->debugger) {
         if (riscv_has_ext(env, RVH)) {

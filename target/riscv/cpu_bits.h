@@ -88,9 +88,9 @@
 
 /* Matrix CSR */
 #define CSR_MCSR            0x802
-#define CSR_MTILEM          0xcc5
-#define CSR_MTILEN          0xcc6
-#define CSR_MTILEK          0xcc7
+#define CSR_MTILEM          0xcc4
+#define CSR_MTILEN          0xcc5
+#define CSR_MTILEK          0xcc6
 #define CSR_XMISA           0xcc0
 #define CSR_XTLENB          0xcc1
 #define CSR_XTRLENB         0xcc2
@@ -618,7 +618,8 @@ typedef enum {
 #define SSTATUS_XS          0x00018000
 #define SSTATUS_SUM         0x00040000 /* since: priv-1.10 */
 #define SSTATUS_MXR         0x00080000
-#define SSTATUS_MS          0x01800000
+#define SSTATUS_MS          0x06000000
+#define MSTATUS_MS          SSTATUS_MS
 
 #define SSTATUS64_UXL       0x0000000300000000ULL
 
