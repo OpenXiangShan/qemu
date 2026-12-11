@@ -8,7 +8,6 @@ __attribute__((unused))
 static checkpoint_header default_cpt_header = {
   .magic_number = MAGIC_NUMBER,
   .cpt_offset = sizeof(checkpoint_header) + sizeof(single_core_rvgc_rvv_rvh_memlayout),
-  .cpu_num = 2,
   .single_core_size = 1 * 1024 * 1024,
   .version = 0x20240125,
 };

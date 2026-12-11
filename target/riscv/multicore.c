@@ -23,6 +23,7 @@
 #include "system/cpu-timers.h"
 #include "system/physmem.h"
 #include "system/runstate.h"
+#include "system/cpus.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -30,6 +31,7 @@
 
 static uint64_t global_mtime = 0;
 gint simpoint_checkpoint_exit = 0;
+NEMUState *local_nemu_state;
 
 #define relative_kernel_exec_insns(ns, cpu_idx) (ns->sync_info.workload_insns[cpu_idx] - ns->sync_info.kernel_insns[cpu_idx])
 
@@ -211,6 +213,8 @@ serialize(uint64_t memory_addr, int cpu_idx, int cpus, uint64_t inst_count)
     bool using_gcpt_mmio = false;
     char *hardware_status_buffer = (char *)ns->gcpt_memory;
 
+    cpt_header.cpu_num = ms->smp.cpus;
+
 #ifdef USING_PROTOBUF
 
 
@@ -255,10 +259,36 @@ static inline int sync_multicore(NEMUState *ns, uint64_t icount, int cpu_idx, in
 }
 
 
+static void checkpoint_halted_cpu(CPUState *cs, run_on_cpu_data data)
+{
+    NEMUState *ns = local_nemu_state;
+
+    if (g_atomic_int_get(&ns->sync_info.barrier_gen) != data.host_int ||
+        !g_atomic_int_get(&ns->sync_info.barrier_arrive) ||
+        !cs->halted || cpu_has_work(cs)) {
+        return;
+    }
+
+    bql_unlock();
+    try_take_cpt(ns, RISCV_CPU(cs)->env.profiling_insns, cs->cpu_index, true);
+    bql_lock();
+}
+
+void checkpoint_notify_wfi(NEMUState *ns, CPUState *cs)
+{
+    if (ns->sync_info.cpus > 1 &&
+        g_atomic_int_get(&ns->sync_info.barrier_arrive)) {
+        async_run_on_cpu(cs, checkpoint_halted_cpu,
+                         RUN_ON_CPU_HOST_INT(g_atomic_int_get(
+                             &ns->sync_info.barrier_gen)));
+    }
+}
+
 static void try_sync(NEMUState* ns, uint64_t icount, int cpu_idx,
                              bool exit_sync_period, bool *sync_end)
 {
     if (sync_multicore(ns, icount, cpu_idx, exit_sync_period) == WAIT) {
+        ns->sync_info.workload_insns[cpu_idx] = icount;
         /* A generation prevents arrivals leaking into the next barrier. */
         int my_gen = g_atomic_int_get(&ns->sync_info.barrier_gen);
         int arrived = g_atomic_int_add(&ns->sync_info.barrier_arrive, 1) + 1;
@@ -268,8 +298,18 @@ static void try_sync(NEMUState* ns, uint64_t icount, int cpu_idx,
             /* The first arrival freezes global time. */
             cpu_disable_ticks();
             set_global_mtime();
+            for (int i = 0; i < ns->sync_info.cpus; i++) {
+                if (i != cpu_idx) {
+                    async_run_on_cpu(ns->cs_vec[i], checkpoint_halted_cpu,
+                                     RUN_ON_CPU_HOST_INT(my_gen));
+                }
+            }
+            g_atomic_int_set(&ns->sync_info.barrier_ready, 1);
         }
         if (is_leader) {
+            while (!g_atomic_int_get(&ns->sync_info.barrier_ready)) {
+                cpu_relax();
+            }
             *sync_end = true;
         } else {
             while (g_atomic_int_get(&ns->sync_info.barrier_gen) == my_gen) {
@@ -298,6 +338,14 @@ __attribute_maybe_unused__ static inline void multicore_try_take_cpt(NEMUState* 
         wait_times++;
         ns->cpt_func.update_sync_limit_instructions(ns);
 
+        for (int i = 0; i < ns->sync_info.cpus; i++) {
+            if (relative_kernel_exec_insns(ns, i) >
+                (icount - ns->sync_info.kernel_insns[cpu_idx])) {
+                cpu_idx = i;
+                icount = ns->sync_info.workload_insns[i];
+            }
+        }
+
         if ((icount - ns->sync_info.kernel_insns[cpu_idx]) >= ns->cpt_func.get_cpt_limit_instructions(ns)) {
 
             info_report("cpu %d get cpt limit wait times %" PRIu64, cpu_idx,
@@ -313,10 +361,10 @@ __attribute_maybe_unused__ static inline void multicore_try_take_cpt(NEMUState* 
         }
 
         /* Reset arrivals before releasing peers into the next generation. */
+        cpu_enable_ticks();
+        g_atomic_int_set(&ns->sync_info.barrier_ready, 0);
         g_atomic_int_set(&ns->sync_info.barrier_arrive, 0);
         g_atomic_int_add(&ns->sync_info.barrier_gen, 1);
-
-        cpu_enable_ticks();
     }
 
     check_exit(icount);
@@ -356,9 +404,9 @@ static void sync_init(NEMUState *ns, gint cpus){
 
     ns->sync_info.barrier_arrive = 0;
     ns->sync_info.barrier_gen = 0;
+    ns->sync_info.barrier_ready = 0;
 }
 
-NEMUState *local_nemu_state;
 void multicore_checkpoint_init(MachineState *machine)
 {
     MachineState *ms = machine;

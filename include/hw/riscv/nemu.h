@@ -96,6 +96,7 @@ typedef struct sync_info{
     /* Leader (last to arrive) takes the checkpoint and advances barrier_gen. */
     gint barrier_arrive;
     gint barrier_gen;
+    gint barrier_ready;
 }SyncInfo_t;
 
 enum CheckpointMode{

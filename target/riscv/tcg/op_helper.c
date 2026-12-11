@@ -619,13 +619,12 @@ void helper_wfi(CPURISCVState *env)
                (prv_u || (prv_s && get_field(env->hstatus, HSTATUS_VTW)))) {
         riscv_raise_exception(env, RISCV_EXCP_VIRT_INSTRUCTION_FAULT, GETPC());
     } else {
+        cs->halted = 1;
 #ifndef CONFIG_USER_ONLY
         if (local_nemu_state) {
-            try_take_cpt(local_nemu_state, env->profiling_insns,
-                         cs->cpu_index, true);
+            checkpoint_notify_wfi(local_nemu_state, cs);
         }
 #endif
-        cs->halted = 1;
         cs->exception_index = EXCP_HLT;
         cpu_loop_exit(cs);
     }
