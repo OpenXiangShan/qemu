@@ -274,7 +274,7 @@ static inline void set_elem_nibble(void *md, uint32_t i, uint32_t j,
     *packed = (*packed & mask) | shifted;
 }
 
-static inline uint8_t get_elem_nibble(void *md, uint32_t i, uint32_t j,
+static inline int64_t get_elem_nibble(void *md, uint32_t i, uint32_t j,
                                       CPURISCVState *env)
 {
     uint8_t packed = ((uint8_t *)md)[i * get_rlenb(env) + (j >> 1)];
@@ -300,6 +300,54 @@ static inline uint32_t mmext_rows(CPURISCVState *env, mmext_mat_kind kind)
 static inline uint32_t mmext_cols(CPURISCVState *env, mmext_mat_kind kind)
 {
     return (kind == MAT_C) ? (uint32_t)env->mtilen : (uint32_t)env->mtilek;
+}
+
+static uint8_t mmext_packed_get(const uint8_t *row, unsigned column)
+{
+    return extract32(row[column / 2], (column % 2) * 4, 4);
+}
+
+static void mmext_packed_set(uint8_t *row, unsigned column, uint8_t value)
+{
+    row[column / 2] = deposit32(row[column / 2],
+                                (column % 2) * 4, 4, value);
+}
+
+/*
+ * Packed nibbles are addressed by memory row and column pair.  Keeping this
+ * path separate preserves the untouched nibble for an odd logical width.
+ */
+static void mmext_packed_tile(CPURISCVState *env, uint8_t *reg,
+                              target_ulong base, target_ulong stride,
+                              unsigned rows, unsigned cols, unsigned pitch,
+                              bool transpose, bool store, uintptr_t ra)
+{
+    for (unsigned i = 0; i < rows; i++) {
+        for (unsigned j = 0; j < cols; j += 2) {
+            unsigned c = transpose ? i : j;
+            uint8_t *row = reg + (transpose ? j : i) * pitch;
+            unsigned next_col = transpose ? c : c + 1;
+            uint8_t *next_row = transpose ? row + pitch : row;
+            target_ulong addr = base + i * stride + j / 2;
+            uint8_t pair;
+
+            if (store) {
+                pair = mmext_packed_get(row, c);
+                if (j + 1 < cols) {
+                    pair |= mmext_packed_get(next_row, next_col) << 4;
+                } else {
+                    pair |= cpu_ldub_data_ra(env, addr, ra) & 0xf0;
+                }
+                cpu_stb_data_ra(env, addr, pair, ra);
+            } else {
+                pair = cpu_ldub_data_ra(env, addr, ra);
+                mmext_packed_set(row, c, pair);
+                if (j + 1 < cols) {
+                    mmext_packed_set(next_row, next_col, pair >> 4);
+                }
+            }
+        }
+    }
 }
 
 static void mmext_mload_tile(void *md, target_ulong rs1, target_ulong stride,
@@ -344,6 +392,18 @@ static void mmext_mload_tile(void *md, target_ulong rs1, target_ulong stride,
                         (rows_lim + 1) >> 1 : (target_ulong)rows_lim << esz,
                         ra, MMU_DATA_LOAD);
         }
+    }
+
+    if (packed_nibbles) {
+        uint32_t pitch = kind == MAT_C ?
+            get_mrows(env) * sizeof(uint32_t) : get_rlenb(env);
+
+        memset(md, 0, rows_phys * pitch);
+        mmext_packed_tile(env, md, rs1, stride,
+                          transposed ? cols_lim : rows_lim,
+                          transposed ? rows_lim : cols_lim,
+                          pitch, transposed, false, ra);
+        return;
     }
 
     /* Fill the full physical register; out-of-tile region is zeroed. */
@@ -402,16 +462,31 @@ static void mmext_mstore_tile(void *ms3, target_ulong rs1, target_ulong stride,
     if (kind != MAT_C && cols_lim > cols_phys) {
         riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, ra);
     }
+    bool packed_nibbles = esz == UINT8_MAX;
+
     if (!transposed) {
         for (i = 0; i < rows_lim; i++) {
             probe_pages(env, rs1 + (target_ulong)i * stride,
+                        packed_nibbles ? (cols_lim + 1) >> 1 :
                         (target_ulong)cols_lim << esz, ra, MMU_DATA_STORE);
         }
     } else {
         for (j = 0; j < cols_lim; j++) {
             probe_pages(env, rs1 + (target_ulong)j * stride,
+                        packed_nibbles ? (rows_lim + 1) >> 1 :
                         (target_ulong)rows_lim << esz, ra, MMU_DATA_STORE);
         }
+    }
+
+    if (packed_nibbles) {
+        uint32_t pitch = kind == MAT_C ?
+            get_mrows(env) * sizeof(uint32_t) : get_rlenb(env);
+
+        mmext_packed_tile(env, ms3, rs1, stride,
+                          transposed ? cols_lim : rows_lim,
+                          transposed ? rows_lim : cols_lim,
+                          pitch, transposed, true, ra);
+        return;
     }
 
     for (i = 0; i < rows_lim; i++) {
@@ -564,6 +639,10 @@ static bool mmext_decode_mcfg(CPURISCVState *env, uint32_t mreg_idx,
 static bool mmext_type_to_esz(uint32_t type_code, uint32_t *esz)
 {
     switch (type_code) {
+    case MCFG_TC_INT4:
+    case MCFG_TC_UINT4:
+        *esz = UINT8_MAX;
+        return true;
     case MCFG_TC_INT8:
     case MCFG_TC_UINT8:
         *esz = 0;
@@ -616,10 +695,27 @@ static void mmext_##insn(void *md, target_ulong rs1, target_ulong rs2,          
                      GETPC(), kind, T);                                         \
 }
 
-GEN_MMEXT_PACKED_LD_HELPER(mlae4, MAT_A, false)
-GEN_MMEXT_PACKED_LD_HELPER(mlbe4, MAT_B, false)
+#define GEN_MMEXT_PACKED_ST_HELPER(insn, kind, T)                               \
+static void mmext_##insn(void *ms3, target_ulong rs1, target_ulong rs2,         \
+                         CPURISCVState *env)                                    \
+{                                                                               \
+    mmext_mstore_tile(ms3, rs1, rs2, st_b, get_elem_nibble, env, UINT8_MAX,     \
+                      GETPC(), kind, T);                                        \
+}
+
+GEN_MMEXT_PACKED_LD_HELPER(mlae4,  MAT_A, false)
+GEN_MMEXT_PACKED_LD_HELPER(mlbe4,  MAT_B, false)
+GEN_MMEXT_PACKED_LD_HELPER(mlce4,  MAT_C, false)
 GEN_MMEXT_PACKED_LD_HELPER(mlate4, MAT_A, true)
 GEN_MMEXT_PACKED_LD_HELPER(mlbte4, MAT_B, true)
+GEN_MMEXT_PACKED_LD_HELPER(mlcte4, MAT_C, true)
+
+GEN_MMEXT_PACKED_ST_HELPER(msae4,  MAT_A, false)
+GEN_MMEXT_PACKED_ST_HELPER(msbe4,  MAT_B, false)
+GEN_MMEXT_PACKED_ST_HELPER(msce4,  MAT_C, false)
+GEN_MMEXT_PACKED_ST_HELPER(msate4, MAT_A, true)
+GEN_MMEXT_PACKED_ST_HELPER(msbte4, MAT_B, true)
+GEN_MMEXT_PACKED_ST_HELPER(mscte4, MAT_C, true)
 
 #define GEN_UNIFIED_LDST_HELPER(NAME, H4, H8, H16, H32, H64)                    \
 void helper_##NAME(void *mreg_ptr, target_ulong rs1, target_ulong rs2,          \
@@ -652,17 +748,17 @@ void helper_##NAME(void *mreg_ptr, target_ulong rs1, target_ulong rs2,          
 
 GEN_UNIFIED_LDST_HELPER(mla,  mlae4,  mlae8,  mlae16,  mlae32, mlae64)
 GEN_UNIFIED_LDST_HELPER(mlb,  mlbe4,  mlbe8,  mlbe16,  mlbe32, mlbe64)
-GEN_UNIFIED_LDST_HELPER(mlc,  mlce8,  mlce8,  mlce16,  mlce32, mlce64)
-GEN_UNIFIED_LDST_HELPER(msa,  msae8,  msae8,  msae16,  msae32, msae64)
-GEN_UNIFIED_LDST_HELPER(msb,  msbe8,  msbe8,  msbe16,  msbe32, msbe64)
-GEN_UNIFIED_LDST_HELPER(msc,  msce8,  msce8,  msce16,  msce32, msce64)
+GEN_UNIFIED_LDST_HELPER(mlc,  mlce4,  mlce8,  mlce16,  mlce32, mlce64)
+GEN_UNIFIED_LDST_HELPER(msa,  msae4,  msae8,  msae16,  msae32, msae64)
+GEN_UNIFIED_LDST_HELPER(msb,  msbe4,  msbe8,  msbe16,  msbe32, msbe64)
+GEN_UNIFIED_LDST_HELPER(msc,  msce4,  msce8,  msce16,  msce32, msce64)
 
 GEN_UNIFIED_LDST_HELPER(mlat, mlate4, mlate8, mlate16, mlate32, mlate64)
 GEN_UNIFIED_LDST_HELPER(mlbt, mlbte4, mlbte8, mlbte16, mlbte32, mlbte64)
-GEN_UNIFIED_LDST_HELPER(mlct, mlcte8, mlcte8, mlcte16, mlcte32, mlcte64)
-GEN_UNIFIED_LDST_HELPER(msat, msate8, msate8, msate16, msate32, msate64)
-GEN_UNIFIED_LDST_HELPER(msbt, msbte8, msbte8, msbte16, msbte32, msbte64)
-GEN_UNIFIED_LDST_HELPER(msct, mscte8, mscte8, mscte16, mscte32, mscte64)
+GEN_UNIFIED_LDST_HELPER(mlct, mlcte4, mlcte8, mlcte16, mlcte32, mlcte64)
+GEN_UNIFIED_LDST_HELPER(msat, msate4, msate8, msate16, msate32, msate64)
+GEN_UNIFIED_LDST_HELPER(msbt, msbte4, msbte8, msbte16, msbte32, msbte64)
+GEN_UNIFIED_LDST_HELPER(msct, mscte4, mscte8, mscte16, mscte32, mscte64)
 
 /* Whole Matrix load/store */
 static void mmext_mload_whole(void *md, target_ulong rs1,
