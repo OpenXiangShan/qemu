@@ -807,7 +807,11 @@ static RISCVException write_vcsr(CPURISCVState *env, int csrno,
 static RISCVException read_mcsr(CPURISCVState *env, int csrno,
                                 target_ulong *val)
 {
-    *val = env->mcsr;
+    *val = ((env->xmxrm & MCSR_RM) |
+            ((env->xmsat & 1) << 2) |
+            ((env->xmfflags & 0x1f) << 3) |
+            ((env->xmfrm & 7) << 8) |
+            ((env->xmsaten & 1) << 11));
     return RISCV_EXCP_NONE;
 }
 
