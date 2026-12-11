@@ -565,6 +565,7 @@ static bool mmext_type_to_esz(uint32_t type_code, uint32_t *esz)
 {
     switch (type_code) {
     case MCFG_TC_INT8:
+    case MCFG_TC_UINT8:
         *esz = 0;
         return true;
     case MCFG_TC_FP16:
@@ -572,6 +573,7 @@ static bool mmext_type_to_esz(uint32_t type_code, uint32_t *esz)
         *esz = 1;
         return true;
     case MCFG_TC_INT32:
+    case MCFG_TC_TF32:
     case MCFG_TC_FP32:
         *esz = 2;
         return true;
@@ -625,6 +627,7 @@ void helper_##NAME(void *mreg_ptr, target_ulong rs1, target_ulong rs2,          
 {                                                                               \
     uint32_t esz;                                                               \
     if (!mmext_mreg_get_esz(env, (uint32_t)mreg_idx, &esz)) {                   \
+        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());           \
         return;                                                                 \
     }                                                                           \
     if (esz == UINT8_MAX) {                                                     \
