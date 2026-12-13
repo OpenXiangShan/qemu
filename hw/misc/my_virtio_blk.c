@@ -138,6 +138,40 @@ static int my_get_blk_capacity(void *priv)
     return info.u.blk.capacity < 0 ? 0 : info.u.blk.capacity;
 }
 
+static int my_get_blk_capacity64(uint64_t *sectors, void *priv)
+{
+    MyVirtioStateBlk *s = priv;
+    struct virtio_backend_info info;
+    int ret = virtio_backend_get_info(s->backend, &info);
+
+    if (ret < 0) {
+        return ret;
+    }
+    if (info.type != VIRTIO_BACKEND_BLK || info.u.blk.capacity < 0) {
+        return -EINVAL;
+    }
+    *sectors = info.u.blk.capacity;
+    return 0;
+}
+
+static int my_replace_blk_backend(
+    const struct virtio_blk_backend_config *config,
+    uint64_t *sectors, void *priv)
+{
+    MyVirtioStateBlk *s = priv;
+    g_autofree char *path = g_strdup(config->image_path);
+    int ret;
+
+    ret = virtio_backend_blk_replace(s->backend, path, sectors);
+    if (ret < 0) {
+        return ret;
+    }
+    /* Keep subsequent checkpoint identity queries on the committed image. */
+    g_free(s->image_path);
+    s->image_path = g_steal_pointer(&path);
+    return 0;
+}
+
 static int my_submit_blk_io(uint64_t sector, void *buf, int len, uint8_t flags, void *priv)
 {
     MyVirtioStateBlk *s = (MyVirtioStateBlk *)priv;
@@ -180,6 +214,8 @@ static struct libvirtio_ops ops = {
     .blk_ops = {
         .submit_blk_io = my_submit_blk_io,
         .get_blk_capacity = my_get_blk_capacity,
+        .get_capacity = my_get_blk_capacity64,
+        .replace_backend = my_replace_blk_backend,
     },
 };
 
@@ -210,6 +246,10 @@ static void my_virtio_blk_release(MyVirtioStateBlk *s)
     if (s->rw_bh) {
         qemu_bh_delete(s->rw_bh);
         s->rw_bh = NULL;
+    }
+    if (s->handle) {
+        virtio_mmio_destroy(s->handle);
+        s->handle = NULL;
     }
     if (s->backend) {
         virtio_backend_destroy(s->backend);
@@ -346,6 +386,39 @@ int my_virtio_blk_checkpoint_backing(uint64_t *bytes, uint8_t sha256[32])
     return digest_len == 32 ? 0 : -EINVAL;
 }
 
+static char *my_virtio_blk_get_backend_file(Object *obj, Error **errp)
+{
+    MyVirtioStateBlk *s = MY_VIRTIO_BLK(obj);
+
+    return g_strdup(s->image_path ? s->image_path : "");
+}
+
+static void my_virtio_blk_set_backend_file(Object *obj, const char *value,
+                                         Error **errp)
+{
+    MyVirtioStateBlk *s = MY_VIRTIO_BLK(obj);
+    struct virtio_backend_change change = {
+        .type = VIRTIO_BACKEND_CHANGE_BLK,
+        .u.blk.image_path = value,
+    };
+    int ret;
+
+    assert(bql_locked());
+    if (!s->handle) {
+        error_setg(errp, "my-virtio-blk is not realized; "
+                   "use image-path at startup");
+        return;
+    }
+    ret = virtio_replace_backend(s->handle, &change);
+    if (ret == -EBUSY) {
+        error_setg(errp, "my-virtio-blk is busy: unmount all users and unbind "
+                   "the guest virtio_blk driver before replacing its backend");
+    } else if (ret < 0) {
+        error_setg_errno(errp, -ret,
+                         "my-virtio-blk backend replacement failed");
+    }
+}
+
 static const Property my_virtio_blk_properties[] = {
     DEFINE_PROP_UINT64("mmio-base", MyVirtioStateBlk, mmio_base, 0),
     DEFINE_PROP_UINT32("mmio-size", MyVirtioStateBlk, mmio_size, 0x1000),
@@ -358,6 +431,11 @@ static void my_virtio_blk_class_init(ObjectClass *klass, const void* data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_props(dc, my_virtio_blk_properties);
+    object_class_property_add_str(klass, "backend-file",
+                                 my_virtio_blk_get_backend_file,
+                                 my_virtio_blk_set_backend_file);
+    object_class_property_set_description(klass, "backend-file",
+        "Current raw backing file; replace only after guest driver unbind");
     dc->realize = my_virtio_blk_realize;
     dc->unrealize = my_virtio_blk_unrealize;
 }
