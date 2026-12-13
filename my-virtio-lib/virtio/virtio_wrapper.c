@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <errno.h>
 #include <string.h>
 #include "virtio_perf_internal.h"
 #include "virtio.h"
@@ -131,7 +132,7 @@ void virtio_process_req(virtio_handle_t handle)
 	struct virtio_mmio_dev *dev = handle;
 	struct libvirtio_callback *cb;
 
-	if (!dev)
+	if (!dev || dev->backend_changing)
 		return;
 
 	cb = &dev->cb;
@@ -139,8 +140,29 @@ void virtio_process_req(virtio_handle_t handle)
 		return;
 
 	vperf_batch_begin(&dev->dev);
+	dev->processing_depth++;
 	cb->process_req(cb->data);
+	dev->processing_depth--;
 	vperf_batch_end(&dev->dev);
+}
+
+int virtio_replace_backend(virtio_handle_t handle,
+			  const struct virtio_backend_change *change)
+{
+	struct virtio_mmio_dev *mdev = handle;
+	int ret;
+
+	if (!change)
+		return -EINVAL;
+	ret = virtio_mmio_check_backend_change(handle);
+	if (ret)
+		return ret;
+	if (!mdev->dev.emu || !mdev->dev.emu->replace_backend)
+		return -EOPNOTSUPP;
+	mdev->backend_changing = true;
+	ret = mdev->dev.emu->replace_backend(&mdev->dev, change);
+	mdev->backend_changing = false;
+	return ret;
 }
 
 int virtio_receive(virtio_handle_t handle, void *buf, int len)
@@ -411,7 +433,8 @@ int virtio_checkpoint_inflight(virtio_handle_t handle)
 	if (!dev) {
 		return 1;
 	}
-	if (dev->config.interrupt_state) {
+	if (dev->config.interrupt_state || dev->processing_depth ||
+	    dev->backend_changing) {
 		return 1;
 	}
 	if (dev->dev.emu && dev->dev.emu->checkpoint_inflight) {

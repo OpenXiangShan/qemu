@@ -73,6 +73,17 @@ static int fpga_gbus_read32(uint32_t addr, uint32_t *val)
 	return -ENOSYS;
 }
 
+static int fpga_gbus_read_buf(uint32_t addr, void *buf, uint32_t size)
+{
+	(void)addr;
+	(void)buf;
+	(void)size;
+	/* Use one platform buffer transfer, not a loop of read32 calls. */
+	fprintf(stderr, "%s: TODO: hook your FPGA gbus CSR buffer read\n",
+		__func__);
+	return -ENOSYS;
+}
+
 static int fpga_gbus_write32(uint32_t addr, uint32_t val)
 {
 	(void)addr;
@@ -179,9 +190,18 @@ static int template_gbus_write(void *opaque, uint32_t addr, uint32_t val)
 	return fpga_gbus_write32(dev->gbus_csr_base + addr, val);
 }
 
+static int template_gbus_read_buf(void *opaque, uint32_t addr, void *buf,
+				  uint32_t size)
+{
+	struct gbus_template_dev *dev = opaque;
+
+	return fpga_gbus_read_buf(dev->gbus_csr_base + addr, buf, size);
+}
+
 static const struct virtio_gbus_ops template_gbus_ops = {
 	.read = template_gbus_read,
 	.write = template_gbus_write,
+	.read_buf = template_gbus_read_buf,
 };
 
 static int template_get_blk_capacity(void *priv)

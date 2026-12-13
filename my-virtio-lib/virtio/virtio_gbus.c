@@ -16,6 +16,9 @@
  * current blk vring walker and backend glue can be reused unchanged.
  */
 
+/* Read offsets 0x000 through 0x1ff; HOST_IRQ_SET at 0x200 is write-only. */
+#define VIRTIO_GBUS_POLL_CSR_SIZE 0x200U
+
 struct virtio_gbus_queue_shadow {
 	uint32_t num;
 	uint32_t align;
@@ -88,6 +91,34 @@ static int virtio_gbus_write_csr(struct virtio_gbus_dev *gdev,
 	vperf_span(&gdev->mdev->dev, VPERF_CSR_WRITE, start, addr, addr,
 		   4, ret, 0, val);
 	return ret;
+}
+
+static int virtio_gbus_read_csr_buf(struct virtio_gbus_dev *gdev,
+				    uint32_t addr, void *buf, uint32_t size)
+{
+	uint64_t start;
+	int ret;
+
+	start = vperf_now(&gdev->mdev->dev, VPERF_MEMORY);
+	ret = gdev->ops->read_buf(gdev->opaque, addr, buf, size);
+	vperf_span(&gdev->mdev->dev, VPERF_CSR_READ, start, addr, addr,
+		   size, ret, 0, 0);
+	return ret;
+}
+
+static int virtio_gbus_read_poll_csr(struct virtio_gbus_dev *gdev,
+				     const uint8_t *snapshot,
+				     uint32_t addr, uint32_t *val)
+{
+	if (!snapshot) {
+		return virtio_gbus_read_csr(gdev, addr, val);
+	}
+
+	*val = (uint32_t)snapshot[addr] |
+	       ((uint32_t)snapshot[addr + 1] << 8) |
+	       ((uint32_t)snapshot[addr + 2] << 16) |
+	       ((uint32_t)snapshot[addr + 3] << 24);
+	return 0;
 }
 
 static bool virtio_gbus_feature_selected(uint32_t features0, uint32_t features1,
@@ -312,6 +343,8 @@ virtio_handle_t virtio_gbus_create(const char *name, uint64_t start, int len,
 static int virtio_gbus_poll_impl(virtio_handle_t handle)
 {
 	struct virtio_gbus_dev *gdev = virtio_gbus_find(handle);
+	uint32_t csr[VIRTIO_GBUS_POLL_CSR_SIZE / sizeof(uint32_t)];
+	const uint8_t *snapshot = NULL;
 	uint32_t features0 = 0;
 	uint32_t features1 = 0;
 	uint32_t page_size = 0;
@@ -335,15 +368,26 @@ static int virtio_gbus_poll_impl(virtio_handle_t handle)
 		return 0;
 	}
 
-	if (virtio_gbus_read_csr(gdev, VIRTIO_GBUS_CSR_RESET_SEQ,
-				 &reset_seq) < 0 ||
-	    virtio_gbus_read_csr(gdev, VIRTIO_GBUS_CSR_STATUS, &status) < 0 ||
-	    virtio_gbus_read_csr(gdev, VIRTIO_GBUS_CSR_DRIVER_FEATURES_0,
-				 &features0) < 0 ||
-	    virtio_gbus_read_csr(gdev, VIRTIO_GBUS_CSR_DRIVER_FEATURES_1,
-				 &features1) < 0 ||
-	    virtio_gbus_read_csr(gdev, VIRTIO_GBUS_CSR_GUEST_PAGE_SIZE,
-				 &page_size) < 0) {
+	if (gdev->ops->read_buf) {
+		if (virtio_gbus_read_csr_buf(gdev, 0, csr, sizeof(csr)) != 0) {
+			return -1;
+		}
+		snapshot = (const uint8_t *)csr;
+	}
+
+	if (virtio_gbus_read_poll_csr(gdev, snapshot, VIRTIO_GBUS_CSR_RESET_SEQ,
+				      &reset_seq) < 0 ||
+	    virtio_gbus_read_poll_csr(gdev, snapshot, VIRTIO_GBUS_CSR_STATUS,
+				      &status) < 0 ||
+	    virtio_gbus_read_poll_csr(gdev, snapshot,
+				      VIRTIO_GBUS_CSR_DRIVER_FEATURES_0,
+				      &features0) < 0 ||
+	    virtio_gbus_read_poll_csr(gdev, snapshot,
+				      VIRTIO_GBUS_CSR_DRIVER_FEATURES_1,
+				      &features1) < 0 ||
+	    virtio_gbus_read_poll_csr(gdev, snapshot,
+				      VIRTIO_GBUS_CSR_GUEST_PAGE_SIZE,
+				      &page_size) < 0) {
 		return -1;
 	}
 
@@ -378,35 +422,39 @@ static int virtio_gbus_poll_impl(virtio_handle_t handle)
 		uint32_t used_low = 0;
 		uint32_t used_high = 0;
 
-		if (virtio_gbus_read_csr(gdev, base + VIRTIO_GBUS_CSR_QUEUE_NUM,
-					 &num) < 0 ||
-		    virtio_gbus_read_csr(gdev, base + VIRTIO_GBUS_CSR_QUEUE_ALIGN,
-					 &align) < 0 ||
-		    virtio_gbus_read_csr(gdev, base + VIRTIO_GBUS_CSR_QUEUE_PFN,
-					 &pfn) < 0 ||
-		    virtio_gbus_read_csr(gdev, base + VIRTIO_GBUS_CSR_QUEUE_READY,
-					 &ready) < 0 ||
-		    virtio_gbus_read_csr(gdev,
-					 base + VIRTIO_GBUS_CSR_QUEUE_NOTIFY_SEQ,
-					 &notify_seq) < 0 ||
-		    virtio_gbus_read_csr(gdev,
-					 base + VIRTIO_GBUS_CSR_QUEUE_DESC_LOW,
-					 &desc_low) < 0 ||
-		    virtio_gbus_read_csr(gdev,
-					 base + VIRTIO_GBUS_CSR_QUEUE_DESC_HIGH,
-					 &desc_high) < 0 ||
-		    virtio_gbus_read_csr(gdev,
-					 base + VIRTIO_GBUS_CSR_QUEUE_AVAIL_LOW,
-					 &avail_low) < 0 ||
-		    virtio_gbus_read_csr(gdev,
-					 base + VIRTIO_GBUS_CSR_QUEUE_AVAIL_HIGH,
-					 &avail_high) < 0 ||
-		    virtio_gbus_read_csr(gdev,
-					 base + VIRTIO_GBUS_CSR_QUEUE_USED_LOW,
-					 &used_low) < 0 ||
-		    virtio_gbus_read_csr(gdev,
-					 base + VIRTIO_GBUS_CSR_QUEUE_USED_HIGH,
-					 &used_high) < 0) {
+		if (virtio_gbus_read_poll_csr(gdev, snapshot,
+					      base + VIRTIO_GBUS_CSR_QUEUE_NUM,
+					      &num) < 0 ||
+		    virtio_gbus_read_poll_csr(gdev, snapshot,
+					      base + VIRTIO_GBUS_CSR_QUEUE_ALIGN,
+					      &align) < 0 ||
+		    virtio_gbus_read_poll_csr(gdev, snapshot,
+					      base + VIRTIO_GBUS_CSR_QUEUE_PFN,
+					      &pfn) < 0 ||
+		    virtio_gbus_read_poll_csr(gdev, snapshot,
+					      base + VIRTIO_GBUS_CSR_QUEUE_READY,
+					      &ready) < 0 ||
+		    virtio_gbus_read_poll_csr(gdev, snapshot,
+					      base + VIRTIO_GBUS_CSR_QUEUE_NOTIFY_SEQ,
+					      &notify_seq) < 0 ||
+		    virtio_gbus_read_poll_csr(gdev, snapshot,
+					      base + VIRTIO_GBUS_CSR_QUEUE_DESC_LOW,
+					      &desc_low) < 0 ||
+		    virtio_gbus_read_poll_csr(gdev, snapshot,
+					      base + VIRTIO_GBUS_CSR_QUEUE_DESC_HIGH,
+					      &desc_high) < 0 ||
+		    virtio_gbus_read_poll_csr(gdev, snapshot,
+					      base + VIRTIO_GBUS_CSR_QUEUE_AVAIL_LOW,
+					      &avail_low) < 0 ||
+		    virtio_gbus_read_poll_csr(gdev, snapshot,
+					      base + VIRTIO_GBUS_CSR_QUEUE_AVAIL_HIGH,
+					      &avail_high) < 0 ||
+		    virtio_gbus_read_poll_csr(gdev, snapshot,
+					      base + VIRTIO_GBUS_CSR_QUEUE_USED_LOW,
+					      &used_low) < 0 ||
+		    virtio_gbus_read_poll_csr(gdev, snapshot,
+					      base + VIRTIO_GBUS_CSR_QUEUE_USED_HIGH,
+					      &used_high) < 0) {
 			return -1;
 		}
 
@@ -419,6 +467,7 @@ static int virtio_gbus_poll_impl(virtio_handle_t handle)
 				       ready, notify_seq, page_size_changed);
 	}
 
+	/* Keep the pre-read sequence so concurrent updates are polled again. */
 	gdev->update_seq = update_seq;
 	gdev->valid = true;
 	return 0;

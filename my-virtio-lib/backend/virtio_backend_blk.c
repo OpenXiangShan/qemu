@@ -30,6 +30,10 @@ static int blk_read_write(struct virtio_backend_blk *blk,
 
 	if (!io->buf && io->len)
 		return -EINVAL;
+	if (io->u.blk.sector > (uint64_t)blk->capacity ||
+	    io->len > ((uint64_t)blk->capacity - io->u.blk.sector) *
+		      VIRTIO_BACKEND_BLK_SECTOR_SIZE)
+		return -EIO;
 
 	off = (off_t)(io->u.blk.sector * VIRTIO_BACKEND_BLK_SECTOR_SIZE);
 	while (done < io->len) {
@@ -41,6 +45,8 @@ static int blk_read_write(struct virtio_backend_blk *blk,
 		else
 			n = pread(blk->fd, rbuf + done,
 				  io->len - done, off + done);
+		if (n < 0 && errno == EINTR)
+			continue;
 		if (n < 0)
 			return -errno;
 		if (!n)
@@ -49,6 +55,16 @@ static int blk_read_write(struct virtio_backend_blk *blk,
 	}
 
 	return 0;
+}
+
+static int blk_flush(struct virtio_backend_blk *blk)
+{
+	int ret;
+
+	do {
+		ret = fsync(blk->fd);
+	} while (ret < 0 && errno == EINTR);
+	return ret < 0 ? -errno : 0;
 }
 
 static int virtio_backend_blk_write(struct virtio_backend *backend,
@@ -62,7 +78,7 @@ static int virtio_backend_blk_write(struct virtio_backend *backend,
 	if (io->u.blk.op == VIRTIO_BACKEND_BLK_WRITE)
 		return blk_read_write(blk, io, 1);
 	if (io->u.blk.op == VIRTIO_BACKEND_BLK_FLUSH)
-		return fsync(blk->fd) < 0 ? -errno : 0;
+		return blk_flush(blk);
 
 	return -EINVAL;
 }
@@ -126,7 +142,8 @@ int virtio_backend_blk_create(struct virtio_backend *backend,
 		return -ENOMEM;
 	blk->fd = -1;
 
-	blk->fd = open(path, O_RDWR);
+	/* O_NONBLOCK prevents a special-file candidate from blocking open(). */
+	blk->fd = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	if (blk->fd < 0) {
 		ret = -errno;
 		goto fail;
@@ -134,6 +151,10 @@ int virtio_backend_blk_create(struct virtio_backend *backend,
 
 	if (fstat(blk->fd, &st) < 0) {
 		ret = -errno;
+		goto fail;
+	}
+	if (!S_ISREG(st.st_mode) && !S_ISBLK(st.st_mode)) {
+		ret = -EINVAL;
 		goto fail;
 	}
 
@@ -144,6 +165,11 @@ int virtio_backend_blk_create(struct virtio_backend *backend,
 		goto fail;
 	}
 #endif
+	if (!size || size > INT64_MAX ||
+	    size % VIRTIO_BACKEND_BLK_SECTOR_SIZE) {
+		ret = -EINVAL;
+		goto fail;
+	}
 
 	blk->image_path = virtio_backend_strdup(path);
 	if (!blk->image_path) {
@@ -162,4 +188,30 @@ fail:
 	free(blk->image_path);
 	free(blk);
 	return ret;
+}
+
+int virtio_backend_blk_replace_file(struct virtio_backend *backend,
+				    const char *path, uint64_t *sectors)
+{
+	struct virtio_backend candidate = { .type = VIRTIO_BACKEND_BLK };
+	struct virtio_backend_config config = {
+		.type = VIRTIO_BACKEND_BLK,
+		.u.blk.image_path = path,
+	};
+	struct virtio_backend_blk *old = backend->dev;
+	int ret;
+
+	ret = virtio_backend_blk_create(&candidate, &config);
+	if (ret)
+		return ret;
+	ret = blk_flush(old);
+	if (ret) {
+		virtio_backend_blk_destroy(&candidate);
+		return ret;
+	}
+	backend->dev = candidate.dev;
+	*sectors = ((struct virtio_backend_blk *)backend->dev)->capacity;
+	candidate.dev = old;
+	virtio_backend_blk_destroy(&candidate);
+	return 0;
 }

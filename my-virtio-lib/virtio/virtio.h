@@ -7,6 +7,7 @@
 #include "list.h"
 
 struct virtio_emulator;
+struct virtio_backend_change;
 
 #define VIRTIO_OK		0
 #define VIRTIO_EFAIL		-1
@@ -154,6 +155,8 @@ struct virtio_emulator {
 	int  (*connect)(struct virtio_device *dev,
 			struct virtio_emulator *emu);
 	void (*disconnect)(struct virtio_device *dev);
+	int (*replace_backend)(struct virtio_device *dev,
+			       const struct virtio_backend_change *change);
 	size_t (*checkpoint_size)(struct virtio_device *dev);
 	int (*checkpoint_save)(struct virtio_device *dev, void *buf, size_t len);
 	int (*checkpoint_load)(struct virtio_device *dev, const void *buf,

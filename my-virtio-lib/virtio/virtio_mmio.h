@@ -192,6 +192,8 @@ struct virtio_mmio_dev {
 	struct virtio_mmio_queue_state queues[VMM_VIRTIO_MMIO_MAX_VQ];
 	bool modern;
 	bool checkpoint_blocked;
+	bool backend_changing;
+	unsigned int processing_depth;
 	bool packed_supported;
 	virtio_handle_t iommu;
 	uint32_t endpoint_id;
@@ -202,6 +204,7 @@ struct virtio_mmio_dev {
 };
 
 void virtio_mmio_dev_show_all(void);
+int virtio_mmio_check_backend_change(virtio_handle_t handle);
 int virtio_dev_mmio_read(struct virtio_mmio_dev *dev,
 			 uint32_t offset, uint32_t *val, uint32_t len);
 int virtio_dev_mmio_write(struct virtio_mmio_dev *mdev,

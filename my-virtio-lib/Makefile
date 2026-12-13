@@ -154,6 +154,9 @@ TEST_SRCS := tests/virtio_perf_test.c tests/virtio_iommu_smoke.c \
 	tests/virtio_video_v10_wire_test.c tests/virtio_video_vq_chain_test.c \
 	tests/virtio_video_v10_eventq_test.c tests/virtio_video_v10_stream_test.c
 TEST_BINS := $(patsubst tests/%.c,$(BUILD_DIR)/tests/%,$(TEST_SRCS))
+ifneq ($(call backend_enabled,$(BACKEND_BLK)),)
+TEST_BINS += $(BUILD_DIR)/tests/virtio_blk_replace_test
+endif
 
 .PHONY: all clean test force-config
 
@@ -242,6 +245,17 @@ $(BUILD_DIR)/backend/virtio_backend_net_vde.backend.o: \
 $(BUILD_DIR)/tests/%: tests/%.c $(TARGET)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(VIRTIO_CFLAGS) $< $(TARGET) -o $@
+
+$(BUILD_DIR)/tests/virtio_blk_replace_test: tests/virtio_blk_replace_test.c $(TARGET) \
+		backend/virtio_backend.c backend/virtio_backend_blk.c $(BACKEND_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(VIRTIO_CFLAGS) \
+		-DVIRTIO_BACKEND_HAS_BLK=1 -DVIRTIO_BACKEND_HAS_NET=0 \
+		-DVIRTIO_BACKEND_HAS_CONSOLE=0 -DVIRTIO_BACKEND_HAS_GPU=0 \
+		-DVIRTIO_BACKEND_HAS_INPUT=0 -DVIRTIO_BACKEND_HAS_UI_VNC=0 \
+		-DVIRTIO_BACKEND_HAS_VIDEO=0 \
+		$< backend/virtio_backend.c backend/virtio_backend_blk.c $(TARGET) \
+		-pthread -Wl,--wrap=fsync -o $@
 
 test: all $(TEST_BINS)
 	@set -e; for test_bin in $(TEST_BINS); do "$$test_bin"; done

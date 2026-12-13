@@ -99,7 +99,66 @@ cd build-myvirtio
 ninja qemu-system-riscv64
 ```
 
+## GBUS CSR polling
+
+`virtio_gbus_poll()` reads the 4-byte `UPDATE_SEQ` CSR first. If the sequence
+has not changed, it returns without reading the rest of the device. To fetch
+the polling state in one buffer transfer when it does change, provide the
+optional `virtio_gbus_ops.read_buf` callback:
+
+```c
+int read_buf(void *opaque, uint32_t addr, void *buf, uint32_t size);
+```
+
+`addr` is a byte offset relative to the device's **GBUS CSR** window, not the
+guest virtio-mmio address. `size` is in bytes and both are 4-byte aligned. The
+callback must synchronously fill the whole buffer in little-endian CSR order
+and return 0. Return a negative error on an incomplete or failed transfer;
+returning a byte count is not supported. Reserved locations within the window
+must be safe to read. The platform adapter adds its device CSR base address.
+
+Poll currently reads a fixed `0x200` bytes for every device, covering GBUS
+offsets `0x000` through `0x1ff`. This includes the common/configuration CSR
+area and all three queue shadow windows in the current GBUS v2 layout. The
+IRQ write CSR at `0x200` is excluded. The length is defined by the private
+`VIRTIO_GBUS_POLL_CSR_SIZE` constant; it does not depend on queue counts or
+the size of the guest MMIO mapping. Platform adapters must support reading
+the entire window, including reserved locations.
+
+The C transport expects GBUS v2 with a queue stride of `0x40`. The existing
+net RTL template still uses GBUS v1 with a stride of `0x20`; it needs a
+matching register map before use with this transport. Increasing the read
+length does not translate between layouts or add missing device CSR fields.
+
+After a successful buffer read, the library parses the snapshot locally and
+uses the existing feature/status/queue synchronization flow. A failed buffer
+read returns an error without updating cached state or processing requests;
+it is not retried through scalar reads. The next poll can retry the same
+sequence. The original pre-read sequence is retained so that a newer update
+observed during transfer is polled again. A single buffer transfer does not
+by itself provide an atomic hardware snapshot.
+
+The original `read` and `write` signatures and the `virtio_gbus_poll()` entry
+point remain unchanged. Zero-initialize `virtio_gbus_ops`; leaving `read_buf`
+NULL keeps the original scalar path. Rebuild platform adapters with the new
+header because the ops structure has grown. With `read_buf`, a changed poll
+uses two read callbacks instead of the previous 39: one sequence read and one
+buffer read. The adapter should use a real platform buffer transfer to reduce
+FPGA communication round trips. The example in
+`template/virtio_gbus/src/virtio_gbus_template.c` includes a
+`fpga_gbus_read_buf()` hardware hook to fill in; omit its `read_buf` initializer
+when using a platform that only implements scalar access.
+
+When performance tracing is enabled, the buffer transfer produces one
+`VPERF_CSR_READ` span with its actual address, byte length, result and duration.
+Local snapshot decoding produces no additional CSR read spans.
+
 ## Source layout
+
+For coordinated offline virtio-blk image replacement, the typed public API,
+callback contract and Linux unbind/bind procedure are documented in
+[docs/blk-backend-replacement.md](docs/blk-backend-replacement.md).
+
 ```
 virtio/                         # Sources and internal headers for libMyVirtio.a
 backend/                        # Sources and internal headers for libMyVirtio_backend.a

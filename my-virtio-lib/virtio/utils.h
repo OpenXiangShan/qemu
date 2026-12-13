@@ -41,6 +41,7 @@ int memory_region_is_overlay(unsigned long start, unsigned long end,
 
 /* virtio blk ops */
 int libvirtio_get_blk_capacity(struct virtio_device *dev);
+int libvirtio_get_blk_capacity64(struct virtio_device *dev, uint64_t *sectors);
 int libvirtio_submit_blk_io(struct virtio_device *dev,
 			    uint64_t sector, void *buf, int len,
 			    uint8_t flags);
