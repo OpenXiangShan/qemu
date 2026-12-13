@@ -32,10 +32,14 @@ VDE_CONFIGURE = [*VIDEO_CONFIGURE, "--disable-vde", "--disable-slirp",
 
 CONSOLE_CONFIGURE = [*VIDEO_CONFIGURE]
 
+BLK_CONFIGURE = [*VDE_CONFIGURE]
+
 KMH_CHECKPOINT_CONFIGURE = [*VIDEO_CONFIGURE, "--enable-zstd", "--disable-debug-info"]
 
 
 def case_profile(case):
+    if case["kind"] == "virtio-blk":
+        return "blk"
     if case["kind"] == "virtio-net-vde":
         return "vde"
     if case["kind"] == "virtio-console":
@@ -68,10 +72,13 @@ def doctor(work, cases):
     if cases:
         required += ["cc", "c++", "make", "ninja", "pkg-config", "ldd"]
     console_linux = any(c["kind"] == "virtio-console" and c["scenario"] == "linux" for c in cases)
-    if console_linux or any(c["kind"] in ("linux", "mcu", "iommu-linux", "libqemu-linux", "libqemu-compose-linux") for c in cases):
+    blk_linux = any(c["kind"] == "virtio-blk" and c["scenario"] == "linux" for c in cases)
+    if console_linux or blk_linux or any(c["kind"] in ("linux", "mcu", "iommu-linux", "libqemu-linux", "libqemu-compose-linux") for c in cases):
         required += ["dtc", "fdtget", "fdtput"]
-    if console_linux:
+    if console_linux or blk_linux:
         required += ["riscv64-linux-gnu-gcc", "riscv64-linux-gnu-objcopy", "riscv64-linux-gnu-ld"]
+    if blk_linux:
+        required += ["mke2fs", "debugfs", "e2fsck"]
     if any(c["kind"] == "libqemu-compose-linux" and c["devices"] for c in cases):
         required += ["e2fsck", "cp"]
     checkpoint = any(c["kind"] in ("checkpoint", "kmh-checkpoint") for c in cases)
@@ -128,7 +135,7 @@ def doctor(work, cases):
             versions[tool] = (result.stdout or result.stderr).splitlines()[:1]
     report = {"tools": tools, "versions": versions, "errors": errors,
               "free_bytes": shutil.disk_usage(work).free,
-              "docker_required": False, "cross_compiler_required": checkpoint or console_linux}
+              "docker_required": False, "cross_compiler_required": checkpoint or console_linux or blk_linux}
     write_json(work / "doctor.json", report)
     if errors:
         raise RuntimeError("preflight failed: " + "; ".join(errors))
@@ -136,7 +143,7 @@ def doctor(work, cases):
 
 
 def build(work, cases, jobs=8, profile="all"):
-    for name in ("system", "libqemu", "video", "vde", "console", "kmh-checkpoint"):
+    for name in ("system", "libqemu", "video", "vde", "console", "blk", "kmh-checkpoint"):
         if profile not in ("all", name):
             continue
         selected = [c for c in cases if case_profile(c) == name]
@@ -158,7 +165,7 @@ def build_profile(work, cases, jobs, profile):
     env.update({"CCACHE_DIR": str(work / "ccache"),
                 "PIP_CACHE_DIR": str(work / "pip-cache")})
     options = {"libqemu": LIB_CONFIGURE, "video": VIDEO_CONFIGURE, "vde": VDE_CONFIGURE,
-               "console": CONSOLE_CONFIGURE,
+               "console": CONSOLE_CONFIGURE, "blk": BLK_CONFIGURE,
                "kmh-checkpoint": KMH_CHECKPOINT_CONFIGURE,
                "system": [*CONFIGURE, "--disable-libqemu"]}[profile]
     if any(c["kind"] in ("checkpoint", "kmh-checkpoint") for c in cases):
@@ -190,6 +197,9 @@ def build_profile(work, cases, jobs, profile):
         shutil.copy2(SOURCE / "pc-bios" / name, firmware / name)
         files[str((firmware / name).relative_to(bundle))] = sha256(firmware / name)
     if not library:
+        if profile == "blk":
+            from blk_build import build_fixtures as build_blk_fixtures
+            files.update(build_blk_fixtures(work, bundle, cases))
         if profile == "console":
             from console_build import build_fixtures as build_console_fixtures
             files.update(build_console_fixtures(work, bundle, cases))
@@ -223,6 +233,11 @@ def verify_bundle(work, case):
             manifest.get("profile") != "vde"
             or not {"--enable-my-virtio", "--disable-vde", "--disable-slirp"}.issubset(manifest.get("configure", []))):
         raise ValueError("VDE requires a my-virtio build with native QEMU VDE/slirp disabled")
+    if case["kind"] == "virtio-blk":
+        needed = "virtio-blk/" + ("agent" if case["scenario"] == "linux" else "backend-test")
+        if (manifest.get("profile") != "blk" or "--enable-my-virtio" not in manifest.get("configure", [])
+                or needed not in manifest.get("files", {})):
+            raise ValueError("virtio-blk requires a blk-enabled build and current fixtures")
     if case["kind"] == "virtio-console" and (
             manifest.get("profile") != "console"
             or "--enable-my-virtio" not in manifest.get("configure", [])):
@@ -246,7 +261,7 @@ def verify_bundle(work, case):
         if proc.returncode or "not found" in proc.stdout:
             raise RuntimeError(f"missing shared libraries for {target}")
     for name, digest in manifest["files"].items():
-        if name.startswith(("share/", "checkpoint/", "kmh-checkpoint/", "virtio-console/")) and sha256(bundle / name) != digest:
+        if name.startswith(("share/", "checkpoint/", "kmh-checkpoint/", "virtio-console/", "virtio-blk/")) and sha256(bundle / name) != digest:
             raise ValueError(f"firmware/fixture bundle hash mismatch: {name}")
     if case["kind"] == "checkpoint":
         from checkpoint_build import verify_fixtures

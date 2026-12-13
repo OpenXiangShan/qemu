@@ -26,11 +26,11 @@
 
 ## 1. 覆盖范围与计数
 
-当前有 **64 个自动执行单元**：23 个 Linux 配置、1 个 ITGen 配置、4 个 qtest
+当前有 **67 个自动执行单元**：23 个 Linux 配置、1 个 ITGen 配置、4 个 qtest
 可执行文件、16 个 libqemu 用例、6 个 virtio-video 用例、1 个 appcov、2 个 VDE 和
-11 个 virtio-console 用例；另有 7 个 BOSC 和 11 个 Kunminghu 手动 checkpoint。
+11 个 virtio-console 和 3 个 virtio-blk 用例；另有 7 个 BOSC 和 11 个 Kunminghu 手动 checkpoint。
 qtest 内部共 **38 个子测试**：die/timebase/DDR 11 个、AXI traffic 4 个、PCIe 11 个、
-DID mapper 12 个。普通 MR 最多选择 45 个执行单元，另有 19 个 extended 配置。
+DID mapper 12 个。普通 MR 最多选择 48 个执行单元，另有 19 个 extended 配置。
 
 | GitLab job | `--group` | 执行单元数 | 主要覆盖 |
 | --- | --- | ---: | --- |
@@ -44,6 +44,7 @@ DID mapper 12 个。普通 MR 最多选择 45 个执行单元，另有 19 个 ex
 | `bosc:virtio-video` | `virtio-video` | 6 | QOM 生命周期、640 帧回环像素/Binder、pause/reset、四类 socket 故障 |
 | `bosc:virtio-net-vde` | `virtio-net-vde` | 2 | 同宿主双 QEMU 共用 switch；跨宿主按 Runner 自动选择 31/32 对端；DHCP/双向大包 ping、slirp HTTP、EP 重连及清理 |
 | `bosc:virtio-console` | `virtio-console` | 11 | 3 项 MR 后端/配置/Linux 三端验收，8 项 extended 单/双端及 FD/EXTERNAL Linux |
+| `bosc:virtio-blk` | `virtio-blk` | 3 | 库回归及 Linux legacy/packed 的 my-virtio-net 控制、unbind/QMP 换盘/bind、持久化和失败恢复 |
 | `bosc:appcov` | `appcov` | 1 | 五段式应用覆盖率采集、bitmap 与分析输出 |
 | `bosc:libqemu` | `libqemu` | 16 | ABI/生命周期、core/compose API、ROM/reset、并发、guest exit、库模式 Linux |
 
@@ -59,7 +60,10 @@ console 的 case、PASS 断言、固定资产和独立构建 profile 见
 [CONSOLE.md](CONSOLE.md)。它验证 initramfs 中的 Linux VirtIO console，不替代
 普通 Linux 的 pmem 根文件系统验收。
 
-边界：my-virtio 覆盖 compose blk、console、窄配置视频回环和单/双宿主 VDE 网络；
+blk 的三个 MR case、17 个子检查、固定输入和独立构建 profile 见 [BLK.md](BLK.md)。
+它验证软件 MMIO 下的协调换盘，不代表自动 MMIO hotplug、K3s 调度或 RTL 验收。
+
+边界：my-virtio 覆盖 compose/checkpoint/换盘 blk、console、窄配置视频回环和单/双宿主 VDE 网络；
 本门禁不覆盖完整 ACPI/UEFI 启动、KVM/M-mode/nested、VFIO、
 cosim/devproxy、RTL/FPGA、直接 generated-DTB MCU 启动，也不包含 ITGen IOMMU
 完整套件。时基 qtest 会检查生成的 ACPI RHCT 字段，但不等于通过 UEFI/ACPI 启动。

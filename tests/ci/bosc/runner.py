@@ -373,6 +373,9 @@ def execute(work, case, paths, directory):
     if case["kind"] == "virtio-net-vde":
         from vde_runner import execute as execute_vde
         return execute_vde(work, case, paths, directory)
+    if case["kind"] == "virtio-blk":
+        from blk_runner import execute as execute_blk
+        return execute_blk(work, case, paths, directory)
     if case["kind"] == "virtio-console":
         from console_runner import execute as execute_console
         return execute_console(work, case, paths, directory)

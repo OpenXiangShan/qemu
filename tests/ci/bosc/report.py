@@ -29,6 +29,18 @@ def aggregate(work, group=None):
                 if case["kind"] == "virtio-net-vde":
                     from vde_checks import evidence_assertions
                     evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
+                if case["kind"] == "virtio-blk":
+                    from blk_checks import evidence_assertions
+                    from build import bundle_dir
+                    evidence = result.get("evidence", {})
+                    evidence_assertions(case, evidence, result.get("checks", []), path.parent)
+                    manifest = read_json(bundle_dir(work, case) / "build.json")
+                    fixture = "virtio-blk/" + ("agent" if case["scenario"] == "linux" else "backend-test")
+                    if (manifest.get("status") != "PASS" or manifest.get("profile") != "blk"
+                            or manifest.get("files", {}).get("qemu-system-riscv64") != evidence.get("qemu_sha256")
+                            or manifest.get("files", {}).get(fixture) != evidence.get("fixture_sha256")
+                            or read_json(path.parent / "scratch-cleanup.json").get("cleaned") is not True):
+                        raise ValueError("blk build identity or cleanup mismatch")
                 if case["kind"] == "virtio-console":
                     from console_checks import evidence_assertions
                     evidence_assertions(case, result.get("evidence", {}), result.get("checks", []))
@@ -95,6 +107,9 @@ def aggregate(work, group=None):
     vde_manifest = work / "bundle-vde/build.json"
     if vde_manifest.exists():
         report["vde_build"] = read_json(vde_manifest)
+    blk_manifest = work / "bundle-blk/build.json"
+    if blk_manifest.exists():
+        report["blk_build"] = read_json(blk_manifest)
     console_manifest = work / "bundle-console/build.json"
     if console_manifest.exists():
         report["console_build"] = read_json(console_manifest)

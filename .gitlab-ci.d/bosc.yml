@@ -119,6 +119,27 @@ bosc:build-console:
       - build/ci/pipeline/asset-evidence/
       - build/ci/pipeline/stage-errors/
 
+bosc:build-blk:
+  stage: build
+  timeout: 80m
+  dependencies: ["bosc:check"]
+  script:
+    - python3 tests/ci/bosc/ci.py doctor --work-dir "$BOSC_CI_WORK" --group virtio-blk
+    - python3 tests/ci/bosc/ci.py build --work-dir "$BOSC_CI_WORK" --group virtio-blk --profile blk --jobs "$BOSC_CI_JOBS"
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - build/ci/pipeline/bundle-blk/
+      - build/ci/pipeline/blk-configure.log*
+      - build/ci/pipeline/blk-build.log*
+      - build/ci/pipeline/blk-backend-build.log*
+      - build/ci/pipeline/blk-guest-build.log*
+      - build/ci/pipeline/doctor.json
+      - build/ci/pipeline/native-dependencies.json
+      - build/ci/pipeline/asset-evidence/
+      - build/ci/pipeline/stage-errors/
+
 bosc:build-video:
   stage: build
   timeout: 80m
@@ -281,11 +302,17 @@ bosc:virtio-console:
   variables:
     BOSC_CI_GROUP: virtio-console
 
+bosc:virtio-blk:
+  extends: .bosc:test
+  dependencies: ["bosc:check", "bosc:build-blk"]
+  variables:
+    BOSC_CI_GROUP: virtio-blk
+
 bosc:report:
   stage: report
   timeout: 10m
   when: always
-  dependencies: ["bosc:check", "bosc:build", "bosc:build-libqemu", "bosc:build-video", "bosc:build-vde", "bosc:build-console", "bosc:qtest", "bosc:kmh-linux", "bosc:ddr", "bosc:mcu", "bosc:itgen", "bosc:iommu", "bosc:did-mapper", "bosc:libqemu", "bosc:virtio-video", "bosc:virtio-net-vde", "bosc:virtio-console", "bosc:appcov"]
+  dependencies: ["bosc:check", "bosc:build", "bosc:build-libqemu", "bosc:build-video", "bosc:build-vde", "bosc:build-console", "bosc:build-blk", "bosc:qtest", "bosc:kmh-linux", "bosc:ddr", "bosc:mcu", "bosc:itgen", "bosc:iommu", "bosc:did-mapper", "bosc:libqemu", "bosc:virtio-video", "bosc:virtio-net-vde", "bosc:virtio-console", "bosc:virtio-blk", "bosc:appcov"]
   script:
     - python3 tests/ci/bosc/ci.py report --work-dir "$BOSC_CI_WORK"
   artifacts:

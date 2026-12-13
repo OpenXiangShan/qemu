@@ -1,7 +1,7 @@
 # BOSC/KMH 本地回归与 GitLab 薄入口
 
 第一阶段先在 Linux x86_64 服务器本地运行。不需要 Docker、GitLab Runner 或
-st-downloader。普通启动组不需要 RISC-V 交叉编译器；console Linux 和 checkpoint
+st-downloader。普通启动组不需要 RISC-V 交叉编译器；blk/console Linux 和 checkpoint
 组编译当前源码的 guest 测试程序时需要交叉工具链。只有当前 QEMU/qtest 和测试程序在本轮编译；MCU、QSPI、
 ITGen、OpenSBI、Linux 和 rootfs 都是 `images.lock.json` 锁定的输入。
 
@@ -33,6 +33,10 @@ checkout 必须匹配锁定 revision 且无 tracked 修改，不会 reset 或覆
 `--assets-dir` 只指定运行镜像，不自动提供构建依赖。
 
 Python 运行器及 QEMU QMP 模块使用标准库，离线 YAML 静态检查另需 PyYAML。
+VirtIO blk 换盘使用独立 `blk` profile 和 `bosc:virtio-blk` job，覆盖库回归、
+Linux legacy/packed 经 my-virtio-net 控制及 QMP 换盘，见 [BLK.md](BLK.md)。
+本组复用已锁定内核/固件/网络用户态，另需 RV64 GNU gcc/objcopy/ld 和
+mke2fs/debugfs/e2fsck。
 VirtIO console 使用独立 `console` profile 和 `bosc:virtio-console` job，包含
 后端边界、参数/lifecycle、Linux 三端输入输出及 extended 组合测试，见
 [CONSOLE.md](CONSOLE.md)。Linux case 还需 RISC-V GNU gcc、objcopy 和 ld，

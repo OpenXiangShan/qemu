@@ -36,6 +36,15 @@ def validate_cases(cases, assets):
             raise ValueError(f"invalid case tier: {case['id']}")
         if not set(case["assets"]).issubset(assets):
             raise ValueError(f"unknown asset in {case['id']}")
+        if case["kind"] == "virtio-blk":
+            from blk_checks import ASSETS, CHECKS
+            scenario = case.get("scenario")
+            linux = scenario == "linux"
+            if (scenario not in CHECKS or case["group"] != "virtio-blk" or case["owner"] != "kmh"
+                    or case["tier"] != "mr" or case["timeout"] < (240 if linux else 60)
+                    or set(case["assets"]) != (ASSETS if linux else set())
+                    or linux and (type(case.get("packed")) is not bool or case.get("cpus") != 1)):
+                raise ValueError("invalid virtio-blk scenario/assets: " + case["id"])
         if case["kind"] == "virtio-console":
             from console_checks import ASSETS, CHECKS, MANAGED
             scenario = case.get("scenario")
@@ -219,6 +228,9 @@ def main():
     if (config["bosc:virtio-console"]["dependencies"] != ["bosc:check", "bosc:build-console"]
             or not {"bosc:build-console", "bosc:virtio-console"}.issubset(config["bosc:report"]["dependencies"])):
         raise ValueError("console jobs/report must consume the separate console build and results")
+    if (config["bosc:virtio-blk"]["dependencies"] != ["bosc:check", "bosc:build-blk"]
+            or not {"bosc:build-blk", "bosc:virtio-blk"}.issubset(config["bosc:report"]["dependencies"])):
+        raise ValueError("blk jobs/report must consume the separate blk build and results")
     checkpoint = config["bosc:checkpoint"]
     if (checkpoint.get("when") != "manual" or checkpoint.get("dependencies") != []
             or checkpoint.get("needs") != []

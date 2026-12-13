@@ -12,6 +12,19 @@
   "rules": [
     {
       "patterns": [
+        "tests/ci/bosc/blk_*.py",
+        "tests/ci/bosc/virtio-blk/*",
+        "hw/misc/my_virtio_blk.c",
+        "my-virtio-lib/virtio/virtio_blk.c",
+        "my-virtio-lib/backend/virtio_backend_blk.c"
+      ],
+      "owners": [
+        "kmh"
+      ],
+      "reason": "KMH controlled MMIO blk replacement and Linux network/QMP acceptance"
+    },
+    {
+      "patterns": [
         "tests/ci/bosc/virtio-console/*",
         "tests/ci/bosc/console_*.py"
       ],

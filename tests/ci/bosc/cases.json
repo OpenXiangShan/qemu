@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "deferred": [
-    "my-virtio beyond compose/checkpoint blk, console, virtio-video and the two-host VDE network profile",
+    "my-virtio beyond compose/checkpoint/replacement blk, console, virtio-video and the two-host VDE network profile",
     "ACPI/UEFI boot",
     "KVM/M-mode/nested",
     "VFIO",
@@ -1392,6 +1392,48 @@
         "iommu_kernel",
         "video_socket_firmware",
         "kmh_checkpoint_initrd"
+      ]
+    },
+    {
+      "kind": "virtio-blk",
+      "group": "virtio-blk",
+      "owner": "kmh",
+      "tier": "mr",
+      "id": "virtio-blk-backend",
+      "scenario": "backend",
+      "timeout": 120,
+      "assets": []
+    },
+    {
+      "kind": "virtio-blk",
+      "group": "virtio-blk",
+      "owner": "kmh",
+      "tier": "mr",
+      "id": "kmh-virtio-blk-replace-legacy",
+      "scenario": "linux",
+      "packed": false,
+      "cpus": 1,
+      "timeout": 300,
+      "assets": [
+        "iommu_kernel",
+        "video_socket_firmware",
+        "vde_guest_initrd"
+      ]
+    },
+    {
+      "kind": "virtio-blk",
+      "group": "virtio-blk",
+      "owner": "kmh",
+      "tier": "mr",
+      "id": "kmh-virtio-blk-replace-packed",
+      "scenario": "linux",
+      "packed": true,
+      "cpus": 1,
+      "timeout": 300,
+      "assets": [
+        "iommu_kernel",
+        "video_socket_firmware",
+        "vde_guest_initrd"
       ]
     }
   ]
