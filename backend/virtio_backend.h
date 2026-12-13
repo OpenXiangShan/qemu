@@ -271,6 +271,15 @@ int virtio_backend_push_readable(virtio_backend_handle_t handle,
 int virtio_backend_get_info(virtio_backend_handle_t handle,
 			    struct virtio_backend_info *info);
 
+/* Transactionally replace a blk image; caller serializes all backend access.
+ * Returns 0/-errno. Opens/validates the candidate and flushes the old disk
+ * before committing. Failure leaves the old disk intact. On success capacity
+ * is in 512-byte sectors. This does not change guest protocol state: platform
+ * adapters call it from libvirtio_blk_ops.replace_backend.
+ */
+int virtio_backend_blk_replace(virtio_backend_handle_t handle,
+			       const char *image_path, uint64_t *capacity_sectors);
+
 /* Parse external/fd or a '+' separated pty/telnet/stdio list (also none).
  * Only console.backend and console.outputs are changed; no I/O is started.
  */

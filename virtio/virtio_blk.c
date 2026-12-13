@@ -1,4 +1,5 @@
 #include <stddef.h>
+#include <errno.h>
 #include <string.h>
 #include "virtio_perf_internal.h"
 #include "virtio_wrapper.h"
@@ -62,6 +63,7 @@ struct virtio_blk_dev_req {
 	struct virtio_iovec		*read_iov;
 	uint32_t			read_iov_cnt;
 	uint32_t			len;
+	uint32_t			used_len;
 	struct virtio_iovec		status_iov;
 	void				*data;
 	//struct vdisk_request		r;
@@ -74,6 +76,7 @@ struct virtio_blk_dev {
 	struct virtio_iovec		iov[VIRTIO_BLK_QUEUE_SIZE];
 	struct virtio_blk_dev_req	reqs[VIRTIO_BLK_QUEUE_SIZE];
 	uint64_t			features;
+	unsigned int			active_requests;
 
 	struct virtio_blk_config 	config;
 
@@ -235,7 +238,7 @@ static int virtio_blk_checkpoint_load(struct virtio_device *dev,
 static int virtio_blk_checkpoint_inflight(struct virtio_device *dev)
 {
     struct virtio_blk_dev *vbdev = dev->emu_data;
-    if (virtio_queue_available(&vbdev->vqs[0])) {
+    if (vbdev->active_requests || virtio_queue_available(&vbdev->vqs[0])) {
         return 1;
     }
     for (unsigned int i = 0; i < VIRTIO_BLK_QUEUE_SIZE; i++) {
@@ -254,11 +257,13 @@ static void virtio_blk_req_complete(struct virtio_device *dev,
 	int queueid = req->vq - vbdev->vqs;
 
 	if (req->read_iov && req->len && req->data &&
-	    (flags == MY_BLK_REQ_READ)) {
+	    (flags == MY_BLK_REQ_READ) && status == VMM_VIRTIO_BLK_S_OK) {
 		if (virtio_buf_to_iovec_write(dev, req->read_iov,
 					      req->read_iov_cnt, req->data,
 					      req->len) != req->len)
 			status = VMM_VIRTIO_BLK_S_IOERR;
+		else
+			req->used_len += req->len;
 	}
 
 	if (req->read_iov) {
@@ -275,7 +280,7 @@ static void virtio_blk_req_complete(struct virtio_device *dev,
 	vperf_phase(dev, VPERF_STATUS);
 	virtio_buf_to_iovec_write(dev, &req->status_iov, 1, &status, 1);
 
-	virtio_queue_set_used_elem(req->vq, req->head, req->len);
+	virtio_queue_set_used_elem(req->vq, req->head, req->used_len);
 
 	if (virtio_queue_should_signal(req->vq)) {
 		//my_print(dev, "####### %s need signal!!!\n", __FUNCTION__);
@@ -293,139 +298,127 @@ static void virtio_blk_req_complete(struct virtio_device *dev,
 
 static void virtio_blk_req_process(void *data)
 {
-	int rc;
-	uint16_t head;
-	uint32_t i, iov_cnt, len;
-	struct virtio_blk_dev *vbdev = (struct virtio_blk_dev *)data;
+	struct virtio_blk_dev *vbdev = data;
 	struct virtio_device *dev = vbdev->vdev;
 	struct virtio_queue *vq = &vbdev->vqs[VIRTIO_BLK_IO_QUEUE];
-	struct virtio_blk_dev_req *req;
-	struct virtio_blk_outhdr hdr;
 
 	while (virtio_queue_available(vq)) {
+		struct virtio_blk_dev_req *req;
+		struct virtio_blk_outhdr hdr;
+		uint32_t i, iov_cnt = 0, len;
+		uint16_t head;
+		uint8_t op = MY_BLK_REQ_FLUSH;
+		uint8_t status = VMM_VIRTIO_BLK_S_IOERR;
+		int rc;
+
 		vperf_req_begin(dev, vq);
-		rc = virtio_queue_get_iovec(vq, vbdev->iov,
-					    &iov_cnt, &len, &head);
-		if (rc) {
-			my_print(dev, "%s: failed to get iovec (error %d)\n",
-				 __FUNCTION__, rc);
-			goto perf_next;
-		}
-
-		if (head >= VIRTIO_BLK_QUEUE_SIZE) {
-			my_print(dev, "%s: invalid request head=%u\n",
-				 __FUNCTION__, head);
+		vbdev->active_requests++;
+		rc = virtio_queue_get_iovec(vq, vbdev->iov, &iov_cnt, &len, &head);
+		if (rc)
+			goto next;
+		if (head >= VIRTIO_BLK_QUEUE_SIZE || iov_cnt < 2) {
 			virtio_queue_set_used_elem(vq, head, 0);
-			goto perf_next;
+			goto next;
 		}
-
 		req = &vbdev->reqs[head];
-
+		memset(req, 0, sizeof(*req));
 		req->vq = vq;
 		req->head = head;
-		req->read_iov = NULL;
-		req->read_iov_cnt = 0;
-		req->len = 0;
-		for (i = 1; i < (iov_cnt - 1); i++) {
+		req->used_len = 1;
+		req->status_iov = vbdev->iov[iov_cnt - 1];
+		for (i = 1; i < iov_cnt - 1; i++) {
+			if (vbdev->iov[i].len > INT_MAX - req->len)
+				goto complete;
 			req->len += vbdev->iov[i].len;
 		}
-		req->status_iov.addr = vbdev->iov[iov_cnt - 1].addr;
-		req->status_iov.len = vbdev->iov[iov_cnt - 1].len;
-
 		vperf_phase(dev, VPERF_HEADER);
-		len = virtio_iovec_to_buf_read(dev, &vbdev->iov[0], 1,
-					       &hdr, sizeof(hdr));
-		if (len < sizeof(hdr)) {
-			virtio_queue_set_used_elem(req->vq, req->head, 0);
-			goto perf_next;
-		}
-
+		if (virtio_iovec_to_buf_read(dev, &vbdev->iov[0], 1,
+					   &hdr, sizeof(hdr)) != sizeof(hdr))
+			goto complete;
 		vperf_req_meta(dev, hdr.sector, req->len, hdr.type);
 		vperf_phase(dev, VPERF_PAYLOAD);
 		switch (hdr.type) {
 		case VMM_VIRTIO_BLK_T_IN:
-			//my_print(dev, "######## %s VMM_VIRTIO_BLK_T_IN\n", __FUNCTION__);
-			req->data = (void *)my_alloc(dev, req->len);
-			if (!req->data) {
-				my_print(dev, "%s: %s malloc failed, len:%d\n", __FUNCTION__, VMM_VIRTIO_BLK_T_IN, req->len);
-				goto perf_next;
-			}
-			len = sizeof(struct virtio_iovec) * (iov_cnt - 2);
-			req->read_iov = (struct virtio_iovec *)my_alloc(dev, len);
-			if (!req->read_iov) {
-				my_print(dev, "%s: %s malloc failed, len:%d\n", __FUNCTION__, VMM_VIRTIO_BLK_T_IN, req->len);
-				goto perf_next;
-			}
-			req->read_iov_cnt = iov_cnt - 2;
-			for (i = 0; i < req->read_iov_cnt; i++) {
-				req->read_iov[i].addr = vbdev->iov[i + 1].addr;
-				req->read_iov[i].len = vbdev->iov[i + 1].len;
-			}
-			//my_print(dev, "%s: VIRTIO_BLK_T_IN dev=%s "
-			//	 "hdr.sector=0x%lx req->len=%d\n",
-			//	 __FUNCTION__, dev->name,
-			//	 (u64)hdr.sector, req->len);
-			if (my_submit_blk_request(dev, hdr.sector, req->data, req->len, MY_BLK_REQ_READ)) {
-				my_print(dev, "%s: submit_blk_request failed\n", __FUNCTION__);
-				goto perf_next;
-			}
-			virtio_blk_req_complete(dev, vbdev, req, MY_BLK_REQ_READ, VMM_VIRTIO_BLK_S_OK);
-
-			break;
 		case VMM_VIRTIO_BLK_T_OUT:
-			//my_print(dev, "######## %s VMM_VIRTIO_BLK_T_OUT\n", __FUNCTION__);
+			op = hdr.type == VMM_VIRTIO_BLK_T_IN ?
+				MY_BLK_REQ_READ : MY_BLK_REQ_WRITE;
+			if (!req->len || req->len % VIRTIO_BLK_SECTOR_SIZE ||
+			    hdr.sector > vbdev->config.capacity ||
+			    req->len / VIRTIO_BLK_SECTOR_SIZE >
+				vbdev->config.capacity - hdr.sector)
+				break;
 			req->data = (void *)my_alloc(dev, req->len);
-			if (!req->data) {
-				my_print(dev, "%s: %s malloc failed, len:%d\n", __FUNCTION__, VMM_VIRTIO_BLK_T_IN, req->len);
-				goto perf_next;
-			}
-			if (virtio_iovec_to_buf_read(dev, &vbdev->iov[1],
-						     iov_cnt - 2, req->data,
-						     req->len) != req->len) {
-				virtio_blk_req_complete(dev, vbdev, req,
-					MY_BLK_REQ_WRITE, VMM_VIRTIO_BLK_S_IOERR);
+			if (!req->data)
+				break;
+			if (op == MY_BLK_REQ_READ) {
+				req->read_iov_cnt = iov_cnt - 2;
+				len = req->read_iov_cnt * sizeof(struct virtio_iovec);
+				req->read_iov = (void *)my_alloc(dev, len);
+				if (!req->read_iov)
+					break;
+				memcpy(req->read_iov, &vbdev->iov[1], len);
+			} else if (virtio_iovec_to_buf_read(dev, &vbdev->iov[1],
+							 iov_cnt - 2, req->data,
+							 req->len) != req->len) {
 				break;
 			}
-			//my_print(dev, "%s: VIRTIO_BLK_T_OUT dev=%s "
-			//	 "hdr.sector=0x%lx req->len=%d\n",
-			//	 __FUNCTION__, dev->name,
-			//	 (u64)hdr.sector, req->len);
-			if (my_submit_blk_request(dev, hdr.sector, req->data, req->len, MY_BLK_REQ_WRITE)) {
-				my_print(dev, "%s: submit_blk_request failed\n", __FUNCTION__);
-				goto perf_next;
-			}
-			virtio_blk_req_complete(dev, vbdev, req, MY_BLK_REQ_WRITE, VMM_VIRTIO_BLK_S_OK);
-
+			if (!my_submit_blk_request(dev, hdr.sector, req->data,
+						   req->len, op))
+				status = VMM_VIRTIO_BLK_S_OK;
 			break;
 		case VMM_VIRTIO_BLK_T_FLUSH:
-			//my_print(dev, "######## %s VMM_VIRTIO_BLK_T_FLUSH\n", __FUNCTION__);
-			virtio_blk_req_complete(dev, vbdev, req, MY_BLK_REQ_FLUSH, VMM_VIRTIO_BLK_S_OK);
+			if (!my_submit_blk_request(dev, 0, NULL, 0, MY_BLK_REQ_FLUSH))
+				status = VMM_VIRTIO_BLK_S_OK;
 			break;
 		case VMM_VIRTIO_BLK_T_GET_ID:
 		{
 			const char id[VMM_VIRTIO_BLK_ID_BYTES] = "my-virtio-blk";
 
-			if (iov_cnt > 2) {
-				virtio_buf_to_iovec_write(dev, &vbdev->iov[1],
-							  iov_cnt - 2,
-							  (void *)id, sizeof(id));
+			if (iov_cnt > 2 &&
+			    virtio_buf_to_iovec_write(dev, &vbdev->iov[1],
+						     iov_cnt - 2, (void *)id,
+						     sizeof(id)) == sizeof(id)) {
+				status = VMM_VIRTIO_BLK_S_OK;
+				req->used_len += sizeof(id);
 			}
-			virtio_blk_req_complete(dev, vbdev, req, 0,
-						VMM_VIRTIO_BLK_S_OK);
 			break;
 		}
 		default:
-			my_print(dev, "%s: unhandled hdr.type=%d\n",
-				 __FUNCTION__, hdr.type);
-			virtio_blk_req_complete(dev, vbdev, req, 0,
-						VMM_VIRTIO_BLK_S_UNSUPP);
+			status = VMM_VIRTIO_BLK_S_UNSUPP;
 			break;
 		}
-perf_next:
+complete:
+		virtio_blk_req_complete(dev, vbdev, req, op, status);
+next:
+		vbdev->active_requests--;
 		vperf_req_end(dev);
 	}
 	vperf_req_end(dev);
+}
 
+static int virtio_blk_replace_backend(struct virtio_device *dev,
+				      const struct virtio_backend_change *change)
+{
+	struct virtio_mmio_dev *mdev = container_of(dev, struct virtio_mmio_dev, dev);
+	struct virtio_blk_dev *vbdev = dev->emu_data;
+	uint64_t capacity;
+	int ret;
+
+	if (change->type != VIRTIO_BACKEND_CHANGE_BLK)
+		return -EOPNOTSUPP;
+	if (!change->u.blk.image_path || !*change->u.blk.image_path)
+		return -EINVAL;
+	if (!mdev->ops->blk_ops.replace_backend)
+		return -EOPNOTSUPP;
+	if (virtio_blk_checkpoint_inflight(dev) || vbdev->vqs[0].desc_count)
+		return -EBUSY;
+	ret = mdev->ops->blk_ops.replace_backend(&change->u.blk, &capacity,
+						mdev->priv);
+	if (ret)
+		return ret;
+	/* The callback has committed: there must be no fallible step after it. */
+	vbdev->config.capacity = capacity;
+	return 0;
 }
 
 static uint64_t virtio_blk_get_host_features(struct virtio_device *dev)
@@ -648,6 +641,7 @@ static int virtio_blk_connect(struct virtio_device *dev,
 			      struct virtio_emulator *emu)
 {
 	struct virtio_blk_dev *vbdev;
+	uint64_t capacity;
 	struct virtio_mmio_dev *mdev = container_of(dev, struct virtio_mmio_dev, dev);
 
 	vbdev = (struct virtio_blk_dev *)my_alloc(dev, sizeof(struct virtio_blk_dev));
@@ -657,9 +651,9 @@ static int virtio_blk_connect(struct virtio_device *dev,
 
 	vbdev->vdev = dev;
 
-	vbdev->config.capacity = my_get_blk_capacity(dev);
-	if (vbdev->config.capacity == -1)
-		vbdev->config.capacity = 1 * 1024 * 1024 * 1024 / VIRTIO_BLK_SECTOR_SIZE;
+	if (libvirtio_get_blk_capacity64(dev, &capacity))
+		capacity = 1 * 1024 * 1024 * 1024 / VIRTIO_BLK_SECTOR_SIZE;
+	vbdev->config.capacity = capacity;
 	vbdev->config.seg_max = VIRTIO_BLK_DISK_SEG_MAX,
 	vbdev->config.blk_size = VIRTIO_BLK_SECTOR_SIZE;
 
@@ -680,6 +674,14 @@ static int virtio_blk_connect(struct virtio_device *dev,
 
 static void virtio_blk_disconnect(struct virtio_device *dev)
 {
+	struct virtio_blk_dev *vbdev = dev->emu_data;
+
+	if (!vbdev)
+		return;
+	virtio_blk_reset(dev);
+	fifo_free(dev, vbdev->req_process);
+	my_free(dev, (uint64_t)(uintptr_t)vbdev, sizeof(*vbdev));
+	dev->emu_data = NULL;
 }
 
 static struct virtio_device_id virtio_blk_emu_id[] = {
@@ -713,6 +715,7 @@ static struct virtio_emulator virtio_blk = {
 	.reset = virtio_blk_reset,
 	.connect = virtio_blk_connect,
 	.disconnect = virtio_blk_disconnect,
+	.replace_backend = virtio_blk_replace_backend,
 };
 
 struct virtio_emulator *virtio_blk_emulator_create(void)

@@ -161,6 +161,26 @@ static int template_blk_capacity(void *priv)
 	return info.u.blk.capacity < 0 ? 0 : info.u.blk.capacity;
 }
 
+static int template_blk_capacity64(uint64_t *sectors, void *priv)
+{
+	struct template_virtio_dev *dev = priv;
+	struct virtio_backend_info info;
+	int ret = virtio_backend_get_info(dev->backend, &info);
+
+	if (ret || info.type != VIRTIO_BACKEND_BLK || info.u.blk.capacity < 0)
+		return -1;
+	*sectors = info.u.blk.capacity;
+	return 0;
+}
+
+static int template_blk_replace(const struct virtio_blk_backend_config *config,
+				 uint64_t *sectors, void *priv)
+{
+	struct template_virtio_dev *dev = priv;
+
+	return virtio_backend_blk_replace(dev->backend, config->image_path, sectors);
+}
+
 static int template_blk_submit(uint64_t sector, void *buf, int len,
 			       uint8_t flags, void *priv)
 {
@@ -281,6 +301,8 @@ static struct libvirtio_ops template_ops = {
 	.blk_ops = {
 		.submit_blk_io = template_blk_submit,
 		.get_blk_capacity = template_blk_capacity,
+		.get_capacity = template_blk_capacity64,
+		.replace_backend = template_blk_replace,
 	},
 	.net_ops = {
 		.set_mac = template_net_set_mac,

@@ -139,6 +139,23 @@ void virtio_backend_destroy(virtio_backend_handle_t handle)
 	free(backend);
 }
 
+int virtio_backend_blk_replace(virtio_backend_handle_t handle,
+			       const char *image_path, uint64_t *capacity_sectors)
+{
+	struct virtio_backend *backend = handle;
+
+	if (!backend || !image_path || !*image_path || !capacity_sectors)
+		return -EINVAL;
+	if (backend->type != VIRTIO_BACKEND_BLK)
+		return -EOPNOTSUPP;
+#if VIRTIO_BACKEND_HAS_BLK
+	return virtio_backend_blk_replace_file(backend, image_path,
+					      capacity_sectors);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
 int virtio_backend_write(virtio_backend_handle_t handle,
 			 const struct virtio_backend_io *io)
 {

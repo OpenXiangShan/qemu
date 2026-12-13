@@ -461,6 +461,12 @@ def check_c_traces(directory):
         assert all(e["transport"] == (name == "gbus") for e in events)
         if name == "gbus":
             assert any(e["kind"] == 14 and e["addr"] == 0x200 for e in events)
+            reads = [e for e in events if e["kind"] == 13]
+            assert len(reads) == 18
+            assert [(e["addr"], e["length"]) for e in reads] == [
+                (0x8, 4), (0, 0x200)
+            ] * 9
+            assert all(e["result"] == 0 and e["end"] > e["start"] for e in reads)
         roots[name] = [
             tuple(
                 e[k]

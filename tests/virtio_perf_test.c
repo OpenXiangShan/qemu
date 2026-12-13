@@ -96,13 +96,11 @@ static void reg(virtio_handle_t h, unsigned off, uint32_t val)
 	assert(!virtio_mmio_write(h, BASE + off, val, 4, &bell));
 }
 
-static int csr_read(void *opaque, uint32_t addr, uint32_t *value)
+static int csr_value(struct fixture *f, uint32_t addr, uint32_t *value)
 {
-	struct fixture *f = opaque;
 	uint32_t off = addr - VIRTIO_GBUS_CSR_QUEUE_BASE;
 
 	*value = 0;
-	f->clock += 2997;
 	if (addr == VIRTIO_GBUS_CSR_UPDATE_SEQ)
 		*value = f->update;
 	else if (addr == VIRTIO_GBUS_CSR_STATUS)
@@ -132,6 +130,33 @@ static int csr_read(void *opaque, uint32_t addr, uint32_t *value)
 		case VIRTIO_GBUS_CSR_QUEUE_NOTIFY_SEQ:
 			*value = f->notify;
 			break;
+		}
+	}
+	return 0;
+}
+
+static int csr_read(void *opaque, uint32_t addr, uint32_t *value)
+{
+	struct fixture *f = opaque;
+
+	f->clock += 2997;
+	return csr_value(f, addr, value);
+}
+
+static int csr_read_buf(void *opaque, uint32_t addr, void *buf, uint32_t size)
+{
+	struct fixture *f = opaque;
+	uint8_t *bytes = buf;
+	uint32_t offset;
+	uint32_t value;
+	unsigned int i;
+
+	assert(addr == 0 && size == 0x200);
+	f->clock += 5997;
+	for (offset = 0; offset < size; offset += 4) {
+		csr_value(f, addr + offset, &value);
+		for (i = 0; i < 4; i++) {
+			bytes[offset + i] = value >> (8 * i);
 		}
 	}
 	return 0;
@@ -182,6 +207,7 @@ static void exercise(const char *out, int gbus, int small)
 	const struct virtio_gbus_ops gops = {
 		.read = csr_read,
 		.write = csr_write,
+		.read_buf = csr_read_buf,
 	};
 	struct virtio_mmio_options opts = { .modern = true };
 	virtio_handle_t h =

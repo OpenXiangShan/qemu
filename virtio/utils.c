@@ -283,6 +283,20 @@ int libvirtio_get_blk_capacity(struct virtio_device *dev)
 	return mdev->ops->blk_ops.get_blk_capacity(mdev->priv);
 }
 
+int libvirtio_get_blk_capacity64(struct virtio_device *dev, uint64_t *sectors)
+{
+	struct virtio_mmio_dev *mdev = container_of(dev, struct virtio_mmio_dev, dev);
+	int capacity;
+
+	if (mdev->ops->blk_ops.get_capacity)
+		return mdev->ops->blk_ops.get_capacity(sectors, mdev->priv);
+	capacity = libvirtio_get_blk_capacity(dev);
+	if (capacity < 0)
+		return -1;
+	*sectors = capacity;
+	return 0;
+}
+
 int libvirtio_genirq_send_msi(struct virtio_device *dev, uint64_t addr,
 				     uint32_t data)
 {

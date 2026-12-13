@@ -134,6 +134,8 @@ int virtio_backend_queue_pop_wait(struct virtio_backend_queue *queue,
 
 int virtio_backend_blk_create(struct virtio_backend *backend,
 			      const struct virtio_backend_config *config);
+int virtio_backend_blk_replace_file(struct virtio_backend *backend,
+				    const char *path, uint64_t *sectors);
 
 int virtio_backend_net_create(struct virtio_backend *backend,
 			      const struct virtio_backend_config *config);

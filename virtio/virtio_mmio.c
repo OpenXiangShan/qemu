@@ -45,7 +45,35 @@
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <errno.h>
+
 static LIST_HEAD(virtio_mmio_dev_list);
+static struct virtio_notify mmio_notify;
+
+int virtio_mmio_check_backend_change(virtio_handle_t handle)
+{
+	struct virtio_mmio_dev *mdev;
+
+	if (!handle)
+		return -EINVAL;
+	/* Validate identity before dereferencing: PCI handles are not MMIO. */
+	list_for_each_entry(mdev, &virtio_mmio_dev_list, list) {
+		if (mdev != handle)
+			continue;
+		if (mdev->dev.vn != &mmio_notify)
+			return -EOPNOTSUPP; /* gbus owns the actual guest registers. */
+		if (mdev->checkpoint_blocked || mdev->backend_changing ||
+		    mdev->processing_depth || mdev->config.interrupt_state ||
+		    (mdev->config.status & ~VMM_VIRTIO_CONFIG_S_ACKNOWLEDGE))
+			return -EBUSY;
+		for (unsigned int i = 0; i < VMM_VIRTIO_MMIO_MAX_VQ; i++) {
+			if (mdev->queues[i].ready || mdev->queues[i].pfn)
+				return -EBUSY;
+		}
+		return 0;
+	}
+	return -EOPNOTSUPP;
+}
 
 static int virtio_mmio_dev_notify(struct virtio_device *dev, uint32_t vq)
 {
