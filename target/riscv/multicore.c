@@ -242,24 +242,45 @@ serialize(uint64_t memory_addr, int cpu_idx, int cpus, uint64_t inst_count)
                           cpt_header.cpt_offset + 1024 * 1024 * cpus);
 }
 
+static inline bool simpoint_hart0_driven(NEMUState *ns)
+{
+    return ns->nemu_args.checkpoint_mode == SimpointCheckpointing &&
+           ns->nemu_args.sync_interval == 0;
+}
+
 static inline int sync_multicore(NEMUState *ns, uint64_t icount, int cpu_idx, int early_exit){
-    if (g_atomic_int_get(&ns->sync_info.online_cpus) != ns->sync_info.cpus) {
+    if (g_atomic_int_get(&ns->sync_info.online_cpus) != ns->sync_info.cpus ||
+        g_atomic_int_get(&simpoint_checkpoint_exit)) {
         return EXIT;
     }
 
-    /* Peers join an existing rendezvous regardless of their own progress. */
-    if (g_atomic_int_get(&ns->sync_info.barrier_arrive)) {
+    /* Peers join an active rendezvous regardless of their own progress. */
+    if (g_atomic_int_get(&ns->sync_info.rendezvous_active)) {
         return WAIT;
     }
 
-    /* BBVs count hart 0 only. Do not freeze time on a faster peer while
-     * hart 0 is in WFI and still needs its timer interrupt to make progress.
-     * Periodic synchronization and Uniform retain their existing triggers. */
-    if (ns->nemu_args.checkpoint_mode == SimpointCheckpointing &&
-        ns->nemu_args.sync_interval == 0) {
-        return cpu_idx == 0 &&
-               (icount - ns->sync_info.kernel_insns[0]) >=
-               ns->cpt_func.get_cpt_limit_instructions(ns) ? WAIT : RUNNING;
+    /* BBVs count hart 0 only. Only hart 0 initiates a SimPoint rendezvous when
+     * sync_interval == 0; faster peers are paced outside the barrier while
+     * hart 0 is running so they cannot race to workload exit, yet immediately
+     * resume if hart 0 halts in WFI and needs a peer/timer wakeup. */
+    if (simpoint_hart0_driven(ns)) {
+        uint64_t limit = ns->cpt_func.get_cpt_limit_instructions(ns);
+        if (cpu_idx == 0) {
+            return (icount - ns->sync_info.kernel_insns[0]) >= limit
+                       ? WAIT : RUNNING;
+        }
+        if ((icount - ns->sync_info.kernel_insns[cpu_idx]) >= limit) {
+            while (!g_atomic_int_get(&ns->sync_info.rendezvous_active) &&
+                   !qatomic_read(&ns->cs_vec[0]->halted) &&
+                   g_atomic_int_get(&ns->sync_info.online_cpus) == ns->sync_info.cpus &&
+                   !g_atomic_int_get(&simpoint_checkpoint_exit)) {
+                g_usleep(50);
+            }
+            if (g_atomic_int_get(&ns->sync_info.rendezvous_active)) {
+                return WAIT;
+            }
+        }
+        return RUNNING;
     }
 
     if (early_exit || ns->cs_vec[cpu_idx]->halted == 1) {
@@ -279,7 +300,7 @@ static void checkpoint_halted_cpu(CPUState *cs, run_on_cpu_data data)
     NEMUState *ns = local_nemu_state;
 
     if (g_atomic_int_get(&ns->sync_info.barrier_gen) != data.host_int ||
-        !g_atomic_int_get(&ns->sync_info.barrier_arrive) ||
+        !g_atomic_int_get(&ns->sync_info.rendezvous_active) ||
         !cs->halted || cpu_has_work(cs)) {
         return;
     }
@@ -292,7 +313,7 @@ static void checkpoint_halted_cpu(CPUState *cs, run_on_cpu_data data)
 void checkpoint_notify_wfi(NEMUState *ns, CPUState *cs)
 {
     if (ns->sync_info.cpus > 1 &&
-        g_atomic_int_get(&ns->sync_info.barrier_arrive)) {
+        g_atomic_int_get(&ns->sync_info.rendezvous_active)) {
         async_run_on_cpu(cs, checkpoint_halted_cpu,
                          RUN_ON_CPU_HOST_INT(g_atomic_int_get(
                              &ns->sync_info.barrier_gen)));
@@ -308,13 +329,15 @@ static void try_sync(NEMUState* ns, uint64_t icount, int cpu_idx,
         int my_gen = g_atomic_int_get(&ns->sync_info.barrier_gen);
         int arrived = g_atomic_int_add(&ns->sync_info.barrier_arrive, 1) + 1;
         bool is_leader = (arrived == ns->sync_info.cpus);
+        bool is_initiator = simpoint_hart0_driven(ns) ? (cpu_idx == 0) : (arrived == 1);
         g_assert(arrived <= ns->sync_info.cpus);
-        if (arrived == 1) {
+        if (is_initiator) {
             /* Serialize timer changes and kicks with the WFI idle check and
              * halt_cond wait. Never hold BQL while spinning at the barrier. */
             bql_lock();
             cpu_disable_ticks();
             set_global_mtime();
+            g_atomic_int_set(&ns->sync_info.rendezvous_active, 1);
             for (int i = 0; i < ns->sync_info.cpus; i++) {
                 if (i != cpu_idx) {
                     async_run_on_cpu(ns->cs_vec[i], checkpoint_halted_cpu,
@@ -388,6 +411,7 @@ __attribute_maybe_unused__ static inline void multicore_try_take_cpt(NEMUState* 
         bql_lock();
         cpu_enable_ticks();
         bql_unlock();
+        g_atomic_int_set(&ns->sync_info.rendezvous_active, 0);
         g_atomic_int_set(&ns->sync_info.barrier_ready, 0);
         g_atomic_int_set(&ns->sync_info.barrier_arrive, 0);
         g_atomic_int_add(&ns->sync_info.barrier_gen, 1);
@@ -431,6 +455,7 @@ static void sync_init(NEMUState *ns, gint cpus){
     ns->sync_info.barrier_arrive = 0;
     ns->sync_info.barrier_gen = 0;
     ns->sync_info.barrier_ready = 0;
+    ns->sync_info.rendezvous_active = 0;
 }
 
 void multicore_checkpoint_init(MachineState *machine)

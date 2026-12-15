@@ -97,6 +97,7 @@ typedef struct sync_info{
     gint barrier_arrive;
     gint barrier_gen;
     gint barrier_ready;
+    gint rendezvous_active;
 }SyncInfo_t;
 
 enum CheckpointMode{
