@@ -247,6 +247,21 @@ static inline int sync_multicore(NEMUState *ns, uint64_t icount, int cpu_idx, in
         return EXIT;
     }
 
+    /* Peers join an existing rendezvous regardless of their own progress. */
+    if (g_atomic_int_get(&ns->sync_info.barrier_arrive)) {
+        return WAIT;
+    }
+
+    /* BBVs count hart 0 only. Do not freeze time on a faster peer while
+     * hart 0 is in WFI and still needs its timer interrupt to make progress.
+     * Periodic synchronization and Uniform retain their existing triggers. */
+    if (ns->nemu_args.checkpoint_mode == SimpointCheckpointing &&
+        ns->nemu_args.sync_interval == 0) {
+        return cpu_idx == 0 &&
+               (icount - ns->sync_info.kernel_insns[0]) >=
+               ns->cpt_func.get_cpt_limit_instructions(ns) ? WAIT : RUNNING;
+    }
+
     if (early_exit || ns->cs_vec[cpu_idx]->halted == 1) {
         return WAIT;
     }
@@ -295,7 +310,9 @@ static void try_sync(NEMUState* ns, uint64_t icount, int cpu_idx,
         bool is_leader = (arrived == ns->sync_info.cpus);
         g_assert(arrived <= ns->sync_info.cpus);
         if (arrived == 1) {
-            /* The first arrival freezes global time. */
+            /* Serialize timer changes and kicks with the WFI idle check and
+             * halt_cond wait. Never hold BQL while spinning at the barrier. */
+            bql_lock();
             cpu_disable_ticks();
             set_global_mtime();
             for (int i = 0; i < ns->sync_info.cpus; i++) {
@@ -304,6 +321,7 @@ static void try_sync(NEMUState* ns, uint64_t icount, int cpu_idx,
                                      RUN_ON_CPU_HOST_INT(my_gen));
                 }
             }
+            bql_unlock();
             g_atomic_int_set(&ns->sync_info.barrier_ready, 1);
         }
         if (is_leader) {
@@ -338,11 +356,17 @@ __attribute_maybe_unused__ static inline void multicore_try_take_cpt(NEMUState* 
         wait_times++;
         ns->cpt_func.update_sync_limit_instructions(ns);
 
-        for (int i = 0; i < ns->sync_info.cpus; i++) {
-            if (relative_kernel_exec_insns(ns, i) >
-                (icount - ns->sync_info.kernel_insns[cpu_idx])) {
-                cpu_idx = i;
-                icount = ns->sync_info.workload_insns[i];
+        if (ns->nemu_args.checkpoint_mode == SimpointCheckpointing) {
+            /* Use the same hart and ROI-relative count as profilingv2 BBVs. */
+            cpu_idx = 0;
+            icount = ns->sync_info.workload_insns[0];
+        } else {
+            for (int i = 0; i < ns->sync_info.cpus; i++) {
+                if (relative_kernel_exec_insns(ns, i) >
+                    (icount - ns->sync_info.kernel_insns[cpu_idx])) {
+                    cpu_idx = i;
+                    icount = ns->sync_info.workload_insns[i];
+                }
             }
         }
 
@@ -361,7 +385,9 @@ __attribute_maybe_unused__ static inline void multicore_try_take_cpt(NEMUState* 
         }
 
         /* Reset arrivals before releasing peers into the next generation. */
+        bql_lock();
         cpu_enable_ticks();
+        bql_unlock();
         g_atomic_int_set(&ns->sync_info.barrier_ready, 0);
         g_atomic_int_set(&ns->sync_info.barrier_arrive, 0);
         g_atomic_int_add(&ns->sync_info.barrier_gen, 1);
