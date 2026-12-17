@@ -523,14 +523,42 @@ typedef enum McfgTypeCode {
     MCFG_TC_RESERVED  = 0xf,
 } McfgTypeCode;
 
+static bool mmext_mcfg_supported(target_ulong cfg)
+{
+    unsigned value = cfg & 0xff;
+    unsigned type = value & 0xf;
+    unsigned table = value >> 4;
+
+    if (table == 0) {
+        return type < MCFG_TC_FP2PACK4;
+    }
+    if (table == 1) {
+        return type == MCFG_TC_MXFP4 ||
+               type == MCFG_TC_FP8E5M2 ||
+               type == MCFG_TC_FP8E4M3;
+    }
+    return false;
+}
+
+void HELPER(msetcfg)(CPURISCVState *env, uint32_t reg, target_ulong value)
+{
+    if (!mmext_mcfg_supported(value)) {
+        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
+    }
+    env->mcfg[reg] = value;
+}
+
 static bool mmext_decode_mcfg(CPURISCVState *env, uint32_t mreg_idx,
                               uint32_t *type_code, uint32_t *table_sel)
 {
-    uint32_t cfg = (uint32_t)env->mcfg[mreg_idx];
+    target_ulong cfg = env->mcfg[mreg_idx];
+    if (!mmext_mcfg_supported(cfg)) {
+        return false;
+    }
 
     *type_code = cfg & 0xf;
     *table_sel = (cfg >> 4) & 0xf;
-    return *type_code != MCFG_TC_RESERVED && *table_sel <= 1;
+    return true;
 }
 
 static bool mmext_type_to_esz(uint32_t type_code, uint32_t *esz)
