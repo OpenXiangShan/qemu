@@ -290,41 +290,108 @@ typedef enum {
     MAT_C,
 } mmext_mat_kind;
 
-/* rows for the requested logical tile */
-static inline uint32_t mmext_rows(CPURISCVState *env, mmext_mat_kind kind)
+/* The physical row pitch is fixed by the register class, not by the type. */
+static inline uint32_t mmext_reg_row_bytes(CPURISCVState *env,
+                                           mmext_mat_kind kind)
 {
-    return (kind == MAT_B) ? (uint32_t)env->mtilen : (uint32_t)env->mtilem;
+    return kind == MAT_C ?
+           (uint32_t)(get_mrows(env) * sizeof(uint32_t)) :
+           (uint32_t)get_rlenb(env);
 }
 
-/* elements per row for the requested logical tile */
-static inline uint32_t mmext_cols(CPURISCVState *env, mmext_mat_kind kind)
+static inline int64_t mmext_reg_get_elem(void *md, uint32_t i, uint32_t j,
+                                         CPURISCVState *env, uint8_t esz,
+                                         mmext_mat_kind kind)
 {
-    return (kind == MAT_C) ? (uint32_t)env->mtilen : (uint32_t)env->mtilek;
+    void *row = (uint8_t *)md + i * mmext_reg_row_bytes(env, kind);
+
+    switch (esz) {
+    case 0:
+        return get_elem_b(row, 0, j, env);
+    case 1:
+        return get_elem_h(row, 0, j, env);
+    case 2:
+        return get_elem_s(row, 0, j, env);
+    default:
+        return get_elem_d(row, 0, j, env);
+    }
+}
+
+static inline void mmext_reg_set_elem(void *md, uint32_t i, uint32_t j,
+                                      CPURISCVState *env, uint8_t esz,
+                                      mmext_mat_kind kind, int64_t val)
+{
+    void *row = (uint8_t *)md + i * mmext_reg_row_bytes(env, kind);
+
+    switch (esz) {
+    case 0:
+        set_elem_b(row, 0, j, env, val);
+        break;
+    case 1:
+        set_elem_h(row, 0, j, env, val);
+        break;
+    case 2:
+        set_elem_s(row, 0, j, env, val);
+        break;
+    default:
+        set_elem_d(row, 0, j, env, val);
+        break;
+    }
+}
+
+/* Validate XLEN CSRs before narrowing them or touching memory/register state. */
+static bool mmext_tile_dims(CPURISCVState *env, mmext_mat_kind kind,
+                            uint8_t esz, bool table1, uint32_t *rows,
+                            uint32_t *cols, uint32_t *row_bytes)
+{
+    target_ulong rows_val = kind == MAT_B ? env->mtilen : env->mtilem;
+    target_ulong cols_val = kind == MAT_C ? env->mtilen : env->mtilek;
+    target_ulong row_bytes_val = mmext_reg_row_bytes(env, kind);
+    target_ulong cols_capacity;
+
+    if (!rows_val || !cols_val || rows_val > get_mrows(env)) {
+        return false;
+    }
+    /* Preserve the experimental table-1 C limit: N <= ROWNUM. */
+    if (kind == MAT_C && table1 && cols_val > get_mrows(env)) {
+        return false;
+    }
+
+    if (esz == UINT8_MAX) {
+        cols_capacity = kind == MAT_C ? get_mrows(env) : row_bytes_val * 2;
+    } else {
+        cols_capacity = row_bytes_val >> esz;
+    }
+    if (cols_val > cols_capacity || row_bytes_val > UINT32_MAX) {
+        return false;
+    }
+
+    *rows = (uint32_t)rows_val;
+    *cols = (uint32_t)cols_val;
+    *row_bytes = (uint32_t)row_bytes_val;
+    return true;
 }
 
 static void mmext_mload_tile(void *md, target_ulong rs1, target_ulong stride,
-                             mmext_ld_fn *ld_elem, mmext_set_elem *set_elem,
-                             CPURISCVState *env, uint8_t esz, uintptr_t ra,
-                             mmext_mat_kind kind, bool transposed)
+                             mmext_ld_fn *ld_elem, CPURISCVState *env,
+                             uint8_t esz, uintptr_t ra,
+                             mmext_mat_kind kind, bool transposed,
+                             bool table1)
 {
     uint32_t i, j;
-    uint32_t rows_lim = mmext_rows(env, kind);
-    uint32_t cols_lim = mmext_cols(env, kind);
+    uint32_t rows_lim, cols_lim, row_bytes;
     uint32_t rows_phys = get_mrows(env);
     uint32_t cols_phys;
     bool packed_nibbles = esz == UINT8_MAX;
-
-    if (kind == MAT_C) {
-        cols_phys = get_mrows(env);
-    } else if (packed_nibbles) {
-        cols_phys = (uint32_t)get_rlenb(env) * 2;
-    } else {
-        cols_phys = (uint32_t)(get_rlenb(env) >> esz);
-    }
     target_ulong addr;
-    if (kind != MAT_C && cols_lim > cols_phys) {
+
+    if (!mmext_tile_dims(env, kind, esz, table1,
+                         &rows_lim, &cols_lim, &row_bytes)) {
         riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, ra);
     }
+    cols_phys = packed_nibbles ?
+        (kind == MAT_C ? get_mrows(env) : row_bytes * 2) :
+        row_bytes >> esz;
 
     /*
      * Probe pages conservatively for the actually-touched memory region.
@@ -364,13 +431,14 @@ static void mmext_mload_tile(void *md, target_ulong rs1, target_ulong stride,
                     set_elem_nibble(md, i, j, env,
                                     (j & 1) ? (packed >> 4) : (packed & 0xf));
                 } else {
-                    set_elem(md, i, j, env, ld_elem(env, addr, ra));
+                    mmext_reg_set_elem(md, i, j, env, esz, kind,
+                                       ld_elem(env, addr, ra));
                 }
             } else {
                 if (packed_nibbles) {
                     set_elem_nibble(md, i, j, env, 0);
                 } else {
-                    set_elem(md, i, j, env, 0);
+                    mmext_reg_set_elem(md, i, j, env, esz, kind, 0);
                 }
             }
         }
@@ -387,21 +455,20 @@ static void mmext_mload_tile(void *md, target_ulong rs1, target_ulong stride,
 }
 
 static void mmext_mstore_tile(void *ms3, target_ulong rs1, target_ulong stride,
-                              mmext_st_fn *st_elem, mmext_get_elem *get_elem,
-                              CPURISCVState *env, uint8_t esz, uintptr_t ra,
-                              mmext_mat_kind kind, bool transposed)
+                              mmext_st_fn *st_elem, CPURISCVState *env,
+                              uint8_t esz, uintptr_t ra,
+                              mmext_mat_kind kind, bool transposed,
+                              bool table1)
 {
     uint32_t i, j;
-    uint32_t rows_lim = mmext_rows(env, kind);
-    uint32_t cols_lim = mmext_cols(env, kind);
-    uint32_t cols_phys = kind == MAT_C ? get_mrows(env) :
-        (esz == UINT8_MAX ? (uint32_t)get_rlenb(env) * 2 :
-         (uint32_t)(get_rlenb(env) >> esz));
+    uint32_t rows_lim, cols_lim, row_bytes;
     target_ulong addr;
 
-    if (kind != MAT_C && cols_lim > cols_phys) {
+    if (!mmext_tile_dims(env, kind, esz, table1,
+                         &rows_lim, &cols_lim, &row_bytes)) {
         riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, ra);
     }
+
     if (!transposed) {
         for (i = 0; i < rows_lim; i++) {
             probe_pages(env, rs1 + (target_ulong)i * stride,
@@ -421,87 +488,89 @@ static void mmext_mstore_tile(void *ms3, target_ulong rs1, target_ulong stride,
             } else {
                 addr = rs1 + (target_ulong)j * stride + ((target_ulong)i << esz);
             }
-            st_elem(env, addr, (uint64_t)get_elem(ms3, i, j, env), ra);
+            st_elem(env, addr,
+                    (uint64_t)mmext_reg_get_elem(ms3, i, j, env, esz, kind),
+                    ra);
         }
     }
 }
 
-#define GEN_MMEXT_LD_HELPER(insn, ld_elem, set_elem, ESZ, kind, T)        \
+#define GEN_MMEXT_LD_HELPER(insn, ld_elem, ESZ, kind, T)                  \
 static void mmext_##insn(void *md, target_ulong rs1, target_ulong rs2,    \
-                         CPURISCVState *env)                              \
+                         CPURISCVState *env, uintptr_t ra, bool table1)   \
 {                                                                         \
-    mmext_mload_tile(md, rs1, rs2, ld_elem, set_elem, env, ESZ, GETPC(),  \
-                     kind, T);                                            \
+    mmext_mload_tile(md, rs1, rs2, ld_elem, env, ESZ, ra, kind, T,        \
+                     table1);                                             \
 }
 
-#define GEN_MMEXT_ST_HELPER(insn, st_elem, get_elem, ESZ, kind, T)        \
+#define GEN_MMEXT_ST_HELPER(insn, st_elem, ESZ, kind, T)                  \
 static void mmext_##insn(void *ms3, target_ulong rs1, target_ulong rs2,   \
-                         CPURISCVState *env)                              \
+                         CPURISCVState *env, uintptr_t ra, bool table1)   \
 {                                                                         \
-    mmext_mstore_tile(ms3, rs1, rs2, st_elem, get_elem, env, ESZ, GETPC(),\
-                      kind, T);                                           \
+    mmext_mstore_tile(ms3, rs1, rs2, st_elem, env, ESZ, ra, kind, T,      \
+                      table1);                                            \
 }
 
-GEN_MMEXT_LD_HELPER(mlae8,  ld_b, set_elem_b, 0, MAT_A, false)
-GEN_MMEXT_LD_HELPER(mlae16, ld_h, set_elem_h, 1, MAT_A, false)
-GEN_MMEXT_LD_HELPER(mlae32, ld_w, set_elem_s, 2, MAT_A, false)
-GEN_MMEXT_LD_HELPER(mlae64, ld_d, set_elem_d, 3, MAT_A, false)
+GEN_MMEXT_LD_HELPER(mlae8,  ld_b, 0, MAT_A, false)
+GEN_MMEXT_LD_HELPER(mlae16, ld_h, 1, MAT_A, false)
+GEN_MMEXT_LD_HELPER(mlae32, ld_w, 2, MAT_A, false)
+GEN_MMEXT_LD_HELPER(mlae64, ld_d, 3, MAT_A, false)
 
-GEN_MMEXT_LD_HELPER(mlbe8,  ld_b, set_elem_b, 0, MAT_B, false)
-GEN_MMEXT_LD_HELPER(mlbe16, ld_h, set_elem_h, 1, MAT_B, false)
-GEN_MMEXT_LD_HELPER(mlbe32, ld_w, set_elem_s, 2, MAT_B, false)
-GEN_MMEXT_LD_HELPER(mlbe64, ld_d, set_elem_d, 3, MAT_B, false)
+GEN_MMEXT_LD_HELPER(mlbe8,  ld_b, 0, MAT_B, false)
+GEN_MMEXT_LD_HELPER(mlbe16, ld_h, 1, MAT_B, false)
+GEN_MMEXT_LD_HELPER(mlbe32, ld_w, 2, MAT_B, false)
+GEN_MMEXT_LD_HELPER(mlbe64, ld_d, 3, MAT_B, false)
 
-GEN_MMEXT_LD_HELPER(mlce8,  ld_b, set_elem_b, 0, MAT_C, false)
-GEN_MMEXT_LD_HELPER(mlce16, ld_h, set_elem_h, 1, MAT_C, false)
-GEN_MMEXT_LD_HELPER(mlce32, ld_w, set_elem_s, 2, MAT_C, false)
-GEN_MMEXT_LD_HELPER(mlce64, ld_d, set_elem_d, 3, MAT_C, false)
+GEN_MMEXT_LD_HELPER(mlce8,  ld_b, 0, MAT_C, false)
+GEN_MMEXT_LD_HELPER(mlce16, ld_h, 1, MAT_C, false)
+GEN_MMEXT_LD_HELPER(mlce32, ld_w, 2, MAT_C, false)
+GEN_MMEXT_LD_HELPER(mlce64, ld_d, 3, MAT_C, false)
 
-GEN_MMEXT_ST_HELPER(msae8,  st_b, get_elem_b, 0, MAT_A, false)
-GEN_MMEXT_ST_HELPER(msae16, st_h, get_elem_h, 1, MAT_A, false)
-GEN_MMEXT_ST_HELPER(msae32, st_w, get_elem_s, 2, MAT_A, false)
-GEN_MMEXT_ST_HELPER(msae64, st_d, get_elem_d, 3, MAT_A, false)
+GEN_MMEXT_ST_HELPER(msae8,  st_b, 0, MAT_A, false)
+GEN_MMEXT_ST_HELPER(msae16, st_h, 1, MAT_A, false)
+GEN_MMEXT_ST_HELPER(msae32, st_w, 2, MAT_A, false)
+GEN_MMEXT_ST_HELPER(msae64, st_d, 3, MAT_A, false)
 
-GEN_MMEXT_ST_HELPER(msbe8,  st_b, get_elem_b, 0, MAT_B, false)
-GEN_MMEXT_ST_HELPER(msbe16, st_h, get_elem_h, 1, MAT_B, false)
-GEN_MMEXT_ST_HELPER(msbe32, st_w, get_elem_s, 2, MAT_B, false)
-GEN_MMEXT_ST_HELPER(msbe64, st_d, get_elem_d, 3, MAT_B, false)
+GEN_MMEXT_ST_HELPER(msbe8,  st_b, 0, MAT_B, false)
+GEN_MMEXT_ST_HELPER(msbe16, st_h, 1, MAT_B, false)
+GEN_MMEXT_ST_HELPER(msbe32, st_w, 2, MAT_B, false)
+GEN_MMEXT_ST_HELPER(msbe64, st_d, 3, MAT_B, false)
 
-GEN_MMEXT_ST_HELPER(msce8,  st_b, get_elem_b, 0, MAT_C, false)
-GEN_MMEXT_ST_HELPER(msce16, st_h, get_elem_h, 1, MAT_C, false)
-GEN_MMEXT_ST_HELPER(msce32, st_w, get_elem_s, 2, MAT_C, false)
-GEN_MMEXT_ST_HELPER(msce64, st_d, get_elem_d, 3, MAT_C, false)
+GEN_MMEXT_ST_HELPER(msce8,  st_b, 0, MAT_C, false)
+GEN_MMEXT_ST_HELPER(msce16, st_h, 1, MAT_C, false)
+GEN_MMEXT_ST_HELPER(msce32, st_w, 2, MAT_C, false)
+GEN_MMEXT_ST_HELPER(msce64, st_d, 3, MAT_C, false)
 
 /* ---- Transposed variants ---- */
-GEN_MMEXT_LD_HELPER(mlate8,  ld_b, set_elem_b, 0, MAT_A, true)
-GEN_MMEXT_LD_HELPER(mlate16, ld_h, set_elem_h, 1, MAT_A, true)
-GEN_MMEXT_LD_HELPER(mlate32, ld_w, set_elem_s, 2, MAT_A, true)
-GEN_MMEXT_LD_HELPER(mlate64, ld_d, set_elem_d, 3, MAT_A, true)
+GEN_MMEXT_LD_HELPER(mlate8,  ld_b, 0, MAT_A, true)
+GEN_MMEXT_LD_HELPER(mlate16, ld_h, 1, MAT_A, true)
+GEN_MMEXT_LD_HELPER(mlate32, ld_w, 2, MAT_A, true)
+GEN_MMEXT_LD_HELPER(mlate64, ld_d, 3, MAT_A, true)
 
-GEN_MMEXT_LD_HELPER(mlbte8,  ld_b, set_elem_b, 0, MAT_B, true)
-GEN_MMEXT_LD_HELPER(mlbte16, ld_h, set_elem_h, 1, MAT_B, true)
-GEN_MMEXT_LD_HELPER(mlbte32, ld_w, set_elem_s, 2, MAT_B, true)
-GEN_MMEXT_LD_HELPER(mlbte64, ld_d, set_elem_d, 3, MAT_B, true)
+GEN_MMEXT_LD_HELPER(mlbte8,  ld_b, 0, MAT_B, true)
+GEN_MMEXT_LD_HELPER(mlbte16, ld_h, 1, MAT_B, true)
+GEN_MMEXT_LD_HELPER(mlbte32, ld_w, 2, MAT_B, true)
+GEN_MMEXT_LD_HELPER(mlbte64, ld_d, 3, MAT_B, true)
 
-GEN_MMEXT_LD_HELPER(mlcte8,  ld_b, set_elem_b, 0, MAT_C, true)
-GEN_MMEXT_LD_HELPER(mlcte16, ld_h, set_elem_h, 1, MAT_C, true)
-GEN_MMEXT_LD_HELPER(mlcte32, ld_w, set_elem_s, 2, MAT_C, true)
-GEN_MMEXT_LD_HELPER(mlcte64, ld_d, set_elem_d, 3, MAT_C, true)
+GEN_MMEXT_LD_HELPER(mlcte8,  ld_b, 0, MAT_C, true)
+GEN_MMEXT_LD_HELPER(mlcte16, ld_h, 1, MAT_C, true)
+GEN_MMEXT_LD_HELPER(mlcte32, ld_w, 2, MAT_C, true)
+GEN_MMEXT_LD_HELPER(mlcte64, ld_d, 3, MAT_C, true)
 
-GEN_MMEXT_ST_HELPER(msate8,  st_b, get_elem_b, 0, MAT_A, true)
-GEN_MMEXT_ST_HELPER(msate16, st_h, get_elem_h, 1, MAT_A, true)
-GEN_MMEXT_ST_HELPER(msate32, st_w, get_elem_s, 2, MAT_A, true)
-GEN_MMEXT_ST_HELPER(msate64, st_d, get_elem_d, 3, MAT_A, true)
+GEN_MMEXT_ST_HELPER(msate8,  st_b, 0, MAT_A, true)
+GEN_MMEXT_ST_HELPER(msate16, st_h, 1, MAT_A, true)
+GEN_MMEXT_ST_HELPER(msate32, st_w, 2, MAT_A, true)
+GEN_MMEXT_ST_HELPER(msate64, st_d, 3, MAT_A, true)
 
-GEN_MMEXT_ST_HELPER(msbte8,  st_b, get_elem_b, 0, MAT_B, true)
-GEN_MMEXT_ST_HELPER(msbte16, st_h, get_elem_h, 1, MAT_B, true)
-GEN_MMEXT_ST_HELPER(msbte32, st_w, get_elem_s, 2, MAT_B, true)
-GEN_MMEXT_ST_HELPER(msbte64, st_d, get_elem_d, 3, MAT_B, true)
+GEN_MMEXT_ST_HELPER(msbte8,  st_b, 0, MAT_B, true)
+GEN_MMEXT_ST_HELPER(msbte16, st_h, 1, MAT_B, true)
+GEN_MMEXT_ST_HELPER(msbte32, st_w, 2, MAT_B, true)
+GEN_MMEXT_ST_HELPER(msbte64, st_d, 3, MAT_B, true)
 
-GEN_MMEXT_ST_HELPER(mscte8,  st_b, get_elem_b, 0, MAT_C, true)
-GEN_MMEXT_ST_HELPER(mscte16, st_h, get_elem_h, 1, MAT_C, true)
-GEN_MMEXT_ST_HELPER(mscte32, st_w, get_elem_s, 2, MAT_C, true)
-GEN_MMEXT_ST_HELPER(mscte64, st_d, get_elem_d, 3, MAT_C, true)
+GEN_MMEXT_ST_HELPER(mscte8,  st_b, 0, MAT_C, true)
+GEN_MMEXT_ST_HELPER(mscte16, st_h, 1, MAT_C, true)
+GEN_MMEXT_ST_HELPER(mscte32, st_w, 2, MAT_C, true)
+GEN_MMEXT_ST_HELPER(mscte64, st_d, 3, MAT_C, true)
 
 /* ----------- Unified matrix load/store for XSAI proposal-12 ----------- */
 typedef enum McfgTypeCode {
@@ -565,6 +634,7 @@ static bool mmext_type_to_esz(uint32_t type_code, uint32_t *esz)
 {
     switch (type_code) {
     case MCFG_TC_INT8:
+    case MCFG_TC_UINT8:
         *esz = 0;
         return true;
     case MCFG_TC_FP16:
@@ -572,6 +642,7 @@ static bool mmext_type_to_esz(uint32_t type_code, uint32_t *esz)
         *esz = 1;
         return true;
     case MCFG_TC_INT32:
+    case MCFG_TC_TF32:
     case MCFG_TC_FP32:
         *esz = 2;
         return true;
@@ -580,11 +651,16 @@ static bool mmext_type_to_esz(uint32_t type_code, uint32_t *esz)
     }
 }
 
-static bool mmext_mreg_get_esz(CPURISCVState *env, uint32_t mreg_idx, uint32_t *esz)
+static bool mmext_mreg_get_esz(CPURISCVState *env, uint32_t mreg_idx,
+                              uint32_t *esz, bool *table1)
 {
     uint32_t type_code, table_sel;
     if (!mmext_decode_mcfg(env, mreg_idx, &type_code, &table_sel)) {
         return false;
+    }
+    *table1 = table_sel == 1;
+    if (table_sel == 0) {
+        return mmext_type_to_esz(type_code, esz);
     }
     if (table_sel == 1) {
         switch (type_code) {
@@ -600,18 +676,15 @@ static bool mmext_mreg_get_esz(CPURISCVState *env, uint32_t mreg_idx, uint32_t *
             return false;
         }
     }
-    if (table_sel != 0) {
-        return false;
-    }
-    return mmext_type_to_esz(type_code, esz);
+    return false;
 }
 
 #define GEN_MMEXT_PACKED_LD_HELPER(insn, kind, T)                               \
 static void mmext_##insn(void *md, target_ulong rs1, target_ulong rs2,          \
-                         CPURISCVState *env)                                    \
+                         CPURISCVState *env, uintptr_t ra, bool table1)         \
 {                                                                               \
-    mmext_mload_tile(md, rs1, rs2, ld_b, set_elem_nibble, env, UINT8_MAX,       \
-                     GETPC(), kind, T);                                         \
+    mmext_mload_tile(md, rs1, rs2, ld_b, env, UINT8_MAX, ra, kind, T,           \
+                     table1);                                                   \
 }
 
 GEN_MMEXT_PACKED_LD_HELPER(mlae4, MAT_A, false)
@@ -624,25 +697,29 @@ void helper_##NAME(void *mreg_ptr, target_ulong rs1, target_ulong rs2,          
                    target_ulong mreg_idx, CPURISCVState *env)                   \
 {                                                                               \
     uint32_t esz;                                                               \
-    if (!mmext_mreg_get_esz(env, (uint32_t)mreg_idx, &esz)) {                   \
+    bool table1;                                                                \
+    uintptr_t ra = GETPC();                                                     \
+                                                                                \
+    if (!mmext_mreg_get_esz(env, (uint32_t)mreg_idx, &esz, &table1)) {          \
+        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, ra);                \
         return;                                                                 \
     }                                                                           \
     if (esz == UINT8_MAX) {                                                     \
-        mmext_##H4(mreg_ptr, rs1, rs2, env);                                   \
+        mmext_##H4(mreg_ptr, rs1, rs2, env, ra, table1);                       \
         return;                                                                 \
     }                                                                           \
     switch (esz) {                                                              \
     case 0:                                                                     \
-        mmext_##H8(mreg_ptr, rs1, rs2, env);                                    \
+        mmext_##H8(mreg_ptr, rs1, rs2, env, ra, table1);                       \
         return;                                                                 \
     case 1:                                                                     \
-        mmext_##H16(mreg_ptr, rs1, rs2, env);                                   \
+        mmext_##H16(mreg_ptr, rs1, rs2, env, ra, table1);                      \
         return;                                                                 \
     case 2:                                                                     \
-        mmext_##H32(mreg_ptr, rs1, rs2, env);                                   \
+        mmext_##H32(mreg_ptr, rs1, rs2, env, ra, table1);                      \
         return;                                                                 \
     default:                                                                    \
-        mmext_##H64(mreg_ptr, rs1, rs2, env);                                   \
+        mmext_##H64(mreg_ptr, rs1, rs2, env, ra, table1);                      \
         return;                                                                 \
     }                                                                           \
 }

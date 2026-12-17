@@ -130,11 +130,6 @@ static inline bool mmext_check_nk(DisasContext *s)
     return !s->nill && !s->kill;
 }
 
-static inline bool mmext_check_mn(DisasContext *s)
-{
-    return !s->mill && !s->nill;
-}
-
 static inline bool mmext_check_mnk(DisasContext *s)
 {
     return !s->mill && !s->nill && !s->kill;
@@ -194,7 +189,11 @@ static bool mmext_check_mldstb(DisasContext *s, uint32_t mreg)
 
 static bool mmext_check_mldstc(DisasContext *s, uint32_t mreg)
 {
-    return require_matrix(s) && mmext_check_mn(s) && mmext_check_acc_reg(mreg);
+    /* C's exact N limit is checked by the runtime helper. This also preserves
+     * the existing zero-size rejection without depending on untracked state
+     * from the TB cache key. */
+    return require_matrix(s) && !s->mill &&
+           mmext_check_acc_reg(mreg);
 }
 
 typedef void gen_helper_ldst(TCGv_ptr, TCGv, TCGv, TCGv, TCGv_env);
