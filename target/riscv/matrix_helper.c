@@ -1900,6 +1900,58 @@ static void mmext_mxfp_macc(void *md, void *ms1, void *ms2,
         get_float_exception_flags(&st));
 }
 
+static unsigned mmext_arith_bits(uint32_t type_code)
+{
+    switch (type_code) {
+    case MCFG_TC_INT4:
+    case MCFG_TC_UINT4:
+        return 4;
+    case MCFG_TC_INT8:
+    case MCFG_TC_UINT8:
+        return 8;
+    case MCFG_TC_FP16:
+    case MCFG_TC_BF16:
+        return 16;
+    case MCFG_TC_INT32:
+    case MCFG_TC_TF32:
+    case MCFG_TC_FP32:
+        return 32;
+    default:
+        return 0;
+    }
+}
+
+static bool mmext_arith_shape_ok(CPURISCVState *env, mmext_mat_kind kind,
+                                 unsigned bits)
+{
+    target_ulong rows = kind == MAT_B ? env->mtilen : env->mtilem;
+    target_ulong cols = kind == MAT_C ? env->mtilen : env->mtilek;
+    target_ulong row_bytes = kind == MAT_C ?
+        get_mrows(env) * sizeof(uint32_t) : get_rlenb(env);
+
+    return bits && rows && cols && rows <= get_mrows(env) &&
+           cols <= row_bytes * 8 / bits;
+}
+
+static bool mmext_arith_config_ok(CPURISCVState *env,
+                                  uint32_t type_a, uint32_t type_b,
+                                  uint32_t type_c)
+{
+    bool integer = type_a <= MCFG_TC_UINT8 &&
+                   type_b <= MCFG_TC_UINT8 &&
+                   mmext_arith_bits(type_a) == mmext_arith_bits(type_b) &&
+                   type_c == MCFG_TC_INT32;
+    bool fp = type_a == type_b &&
+        ((type_c == MCFG_TC_FP32 &&
+          type_a >= MCFG_TC_FP16 && type_a <= MCFG_TC_FP32) ||
+         (type_c == MCFG_TC_FP16 && type_a == MCFG_TC_FP16));
+
+    return (integer || fp) &&
+           mmext_arith_shape_ok(env, MAT_A, mmext_arith_bits(type_a)) &&
+           mmext_arith_shape_ok(env, MAT_B, mmext_arith_bits(type_b)) &&
+           mmext_arith_shape_ok(env, MAT_C, mmext_arith_bits(type_c));
+}
+
 /* ------------ Unified mmacc for XSAI proposal-12 ------------ */
 
 void helper_mmacc(void *md, void *ms1, void *ms2,
@@ -1962,30 +2014,7 @@ void helper_mmacc(void *md, void *ms1, void *ms2,
         riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
     }
 
-    uint32_t k_capacity;
-    switch (type_a) {
-    case MCFG_TC_INT4:
-    case MCFG_TC_UINT4:
-    case MCFG_TC_NVFP4:
-        k_capacity = 2 * get_rlenb(env);
-        break;
-    case MCFG_TC_INT8:
-    case MCFG_TC_UINT8:
-        k_capacity = get_rlenb(env);
-        break;
-    case MCFG_TC_FP16:
-    case MCFG_TC_BF16:
-        k_capacity = get_rlenb(env) / 2;
-        break;
-    case MCFG_TC_INT32:
-    case MCFG_TC_FP32:
-    case MCFG_TC_TF32:
-        k_capacity = get_rlenb(env) / 4;
-        break;
-    default:
-        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
-    }
-    if (env->mtilek == 0 || env->mtilek > k_capacity) {
+    if (!mmext_arith_config_ok(env, type_a, type_b, type_c)) {
         riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
     }
 
