@@ -720,7 +720,22 @@ static bool mmext_mreg_get_esz(CPURISCVState *env, uint32_t mreg_idx,
     }
     *table1 = table_sel == 1;
     if (table_sel == 0) {
-        return mmext_type_to_esz(type_code, esz);
+        switch (type_code) {
+        case MCFG_TC_NVFP4:
+        case MCFG_TC_MXFP4:
+            /* Raw FP4 transfer is defined only for tile-register A/B. */
+            if (mreg_idx >= 4) {
+                return false;
+            }
+            *esz = UINT8_MAX;
+            return true;
+        case MCFG_TC_FP8E5M2:
+        case MCFG_TC_FP8E4M3:
+            *esz = 0;
+            return true;
+        default:
+            return mmext_type_to_esz(type_code, esz);
+        }
     }
     if (table_sel == 1) {
         switch (type_code) {
