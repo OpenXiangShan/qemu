@@ -1078,7 +1078,7 @@ static void mmext_mmaqa_h(void *md, void *ms1, void *ms2, CPURISCVState *env,
 
 /* Integer: mmacc*.w.b map to mmaqa*.b */
 #define GEN_MMACC_B_HELPER(insn, macc_fn_b)                   \
-static void mmext_##insn(void *md, void *ms1, void *ms2,      \
+static void G_GNUC_UNUSED mmext_##insn(void *md, void *ms1, void *ms2, \
                          CPURISCVState *env){                  \
     mmext_mmaqa_b(md, ms1, ms2, env, macc_fn_b);              \
 }
@@ -1090,7 +1090,7 @@ GEN_MMACC_B_HELPER(mmaccsu_w_b, macc_b_su_s)
 
 /* Packed int4: pmmacc*.w.b map to pmmaqa*.b */
 #define GEN_MMACC_P_HELPER(insn, macc_fn_p)                   \
-static void mmext_##insn(void *md, void *ms1, void *ms2,      \
+static void G_GNUC_UNUSED mmext_##insn(void *md, void *ms1, void *ms2, \
                          CPURISCVState *env){                  \
     mmext_mmaqa_p(md, ms1, ms2, env, (macc_fn_p));            \
 }
@@ -1952,6 +1952,113 @@ static bool mmext_arith_config_ok(CPURISCVState *env,
            mmext_arith_shape_ok(env, MAT_C, mmext_arith_bits(type_c));
 }
 
+static uint32_t mmext_arith_get(const uint8_t *row, unsigned column,
+                                unsigned bits)
+{
+    switch (bits) {
+    case 4:
+        return extract32(row[column / 2], (column % 2) * 4, 4);
+    case 8:
+        return row[column];
+    case 16:
+        return lduw_le_p(row + column * 2);
+    case 32:
+        return ldl_le_p(row + column * 4);
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static void mmext_arith_set(uint8_t *row, unsigned column, unsigned bits,
+                            uint32_t value)
+{
+    switch (bits) {
+    case 4:
+        row[column / 2] = deposit32(row[column / 2],
+                                    (column % 2) * 4, 4, value);
+        break;
+    case 8:
+        row[column] = value;
+        break;
+    case 16:
+        stw_le_p(row + column * 2, value);
+        break;
+    case 32:
+        stl_le_p(row + column * 4, value);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static int mmext_arith_integer(uint32_t value, uint32_t type_code)
+{
+    switch (type_code) {
+    case MCFG_TC_INT4:
+        return sextract32(value, 0, 4);
+    case MCFG_TC_INT8:
+        return (int8_t)value;
+    case MCFG_TC_UINT4:
+    case MCFG_TC_UINT8:
+        return value;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static void mmext_integer_dot(CPURISCVState *env, uint8_t *c, unsigned j,
+                              const uint8_t *a, const uint8_t *b,
+                              uint32_t type_a, uint32_t type_b)
+{
+    unsigned bits = mmext_arith_bits(type_a);
+    uint32_t acc_bits = mmext_arith_get(c, j, 32);
+
+    if (env->xmsaten) {
+        int64_t sum = (int32_t)acc_bits;
+
+        for (unsigned k = 0; k < env->mtilek; k++) {
+            int av = mmext_arith_integer(mmext_arith_get(a, k, bits), type_a);
+            int bv = mmext_arith_integer(mmext_arith_get(b, k, bits), type_b);
+            int64_t next = sum + (int64_t)av * bv;
+
+            if (next > INT32_MAX) {
+                sum = INT32_MAX;
+                env->xmsat = 1;
+            } else if (next < INT32_MIN) {
+                sum = INT32_MIN;
+                env->xmsat = 1;
+            } else {
+                sum = next;
+            }
+        }
+        acc_bits = (uint32_t)sum;
+    } else {
+        for (unsigned k = 0; k < env->mtilek; k++) {
+            int av = mmext_arith_integer(mmext_arith_get(a, k, bits), type_a);
+            int bv = mmext_arith_integer(mmext_arith_get(b, k, bits), type_b);
+
+            acc_bits += (uint32_t)((int64_t)av * bv);
+        }
+    }
+
+    mmext_arith_set(c, j, 32, acc_bits);
+}
+
+static void mmext_arith_integer_macc(void *md, void *ms1, void *ms2,
+                                     uint32_t type_a, uint32_t type_b,
+                                     CPURISCVState *env)
+{
+    for (unsigned i = 0; i < env->mtilem; i++) {
+        uint8_t *out = (uint8_t *)md + i * get_mrows(env) * sizeof(uint32_t);
+        const uint8_t *left = (uint8_t *)ms1 + i * get_rlenb(env);
+
+        for (unsigned j = 0; j < env->mtilen; j++) {
+            const uint8_t *right = (uint8_t *)ms2 + j * get_rlenb(env);
+            mmext_integer_dot(env, out, j, left, right, type_a, type_b);
+        }
+    }
+}
+
 /* ------------ Unified mmacc for XSAI proposal-12 ------------ */
 
 void helper_mmacc(void *md, void *ms1, void *ms2,
@@ -2018,42 +2125,9 @@ void helper_mmacc(void *md, void *ms1, void *ms2,
         riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
     }
 
-    if (type_c == MCFG_TC_INT32) {
-        /* int8/uint8 -> int32 */
-        if (type_a == MCFG_TC_INT8 && type_b == MCFG_TC_INT8) {
-            mmext_mmacc_w_b(md, ms1, ms2, env);
-            return;
-        }
-        if (type_a == MCFG_TC_UINT8 && type_b == MCFG_TC_UINT8) {
-            mmext_mmaccu_w_b(md, ms1, ms2, env);
-            return;
-        }
-        if (type_a == MCFG_TC_UINT8 && type_b == MCFG_TC_INT8) {
-            mmext_mmaccus_w_b(md, ms1, ms2, env);
-            return;
-        }
-        if (type_a == MCFG_TC_INT8 && type_b == MCFG_TC_UINT8) {
-            mmext_mmaccsu_w_b(md, ms1, ms2, env);
-            return;
-        }
-
-        /* packed int4/uint4 -> int32 */
-        if (type_a == MCFG_TC_INT4 && type_b == MCFG_TC_INT4) {
-            mmext_pmmacc_w_b(md, ms1, ms2, env);
-            return;
-        }
-        if (type_a == MCFG_TC_UINT4 && type_b == MCFG_TC_UINT4) {
-            mmext_pmmaccu_w_b(md, ms1, ms2, env);
-            return;
-        }
-        if (type_a == MCFG_TC_UINT4 && type_b == MCFG_TC_INT4) {
-            mmext_pmmaccus_w_b(md, ms1, ms2, env);
-            return;
-        }
-        if (type_a == MCFG_TC_INT4 && type_b == MCFG_TC_UINT4) {
-            mmext_pmmaccsu_w_b(md, ms1, ms2, env);
-            return;
-        }
+    if (type_a <= MCFG_TC_UINT8) {
+        mmext_arith_integer_macc(md, ms1, ms2, type_a, type_b, env);
+        return;
     }
 
     if (type_a == MCFG_TC_FP16 && type_b == MCFG_TC_FP16 && type_c == MCFG_TC_FP16) {
