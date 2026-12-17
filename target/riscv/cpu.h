@@ -230,7 +230,6 @@ struct CPUArchState {
     target_ulong xtlenb;
     target_ulong xtrlenb;
     target_ulong xalenb;
-    target_ulong mcsr;
     target_ulong xmxrm;
     target_ulong xmsat;
     target_ulong xmfflags;

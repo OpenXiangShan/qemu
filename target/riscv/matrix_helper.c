@@ -1612,8 +1612,6 @@ static void mmext_mxfp_convert_load(void *md, target_ulong base,
     if (raisedNv) {
         env->xmfflags |= 0x10;
     }
-    env->mcsr = (env->mcsr & ~(target_ulong)MCSR_FFLAGS) |
-        ((env->xmfflags << 3) & MCSR_FFLAGS);
 }
 
 void HELPER(mxfp_convert_a)(void *md, target_ulong rs1, target_ulong rs2,

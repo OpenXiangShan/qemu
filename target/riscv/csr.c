@@ -804,17 +804,25 @@ static RISCVException write_vcsr(CPURISCVState *env, int csrno,
     return RISCV_EXCP_NONE;
 }
 
+static target_ulong mcsr_pack(CPURISCVState *env)
+{
+    return (env->xmxrm & MCSR_RM) |
+           ((env->xmsat & 1) << 2) |
+           ((env->xmfflags & 0x1f) << 3) |
+           ((env->xmfrm & 7) << 8) |
+           ((env->xmsaten & 1) << 11);
+}
+
 static RISCVException read_mcsr(CPURISCVState *env, int csrno,
                                 target_ulong *val)
 {
-    *val = env->mcsr;
+    *val = mcsr_pack(env);
     return RISCV_EXCP_NONE;
 }
 
 static RISCVException write_mcsr(CPURISCVState *env, int csrno,
                                  target_ulong val)
 {
-    env->mcsr = val & (MCSR_RM | MCSR_SAT | MCSR_FFLAGS | MCSR_FRM | MCSR_SATEN);
     env->xmxrm = get_field(val, MCSR_RM);
     env->xmsat = get_field(val, MCSR_SAT);
     env->xmfflags = get_field(val, MCSR_FFLAGS);
@@ -833,7 +841,7 @@ static RISCVException read_xmxrm(CPURISCVState *env, int csrno,
 static RISCVException write_xmxrm(CPURISCVState *env, int csrno,
                                  target_ulong val)
 {
-    env->xmxrm = val;
+    env->xmxrm = val & 0x3;
     return RISCV_EXCP_NONE;
 }
 
@@ -847,7 +855,7 @@ static RISCVException read_xmsat(CPURISCVState *env, int csrno,
 static RISCVException write_xmsat(CPURISCVState *env, int csrno,
                                  target_ulong val)
 {
-    env->xmsat = val;
+    env->xmsat = val & 0x1;
     return RISCV_EXCP_NONE;
 }
 
@@ -861,12 +869,7 @@ static RISCVException read_xmfflags(CPURISCVState *env, int csrno,
 static RISCVException write_xmfflags(CPURISCVState *env, int csrno,
                                  target_ulong val)
 {
-    env->xmfflags = val;
-    if (riscv_cpu_cfg(env)->ext_mxfp_convert_load) {
-        env->xmfflags &= 0x1f;
-        env->mcsr = (env->mcsr & ~(target_ulong)MCSR_FFLAGS) |
-            ((env->xmfflags << 3) & MCSR_FFLAGS);
-    }
+    env->xmfflags = val & 0x1f;
     return RISCV_EXCP_NONE;
 }
 
@@ -880,7 +883,7 @@ static RISCVException read_xmfrm(CPURISCVState *env, int csrno,
 static RISCVException write_xmfrm(CPURISCVState *env, int csrno,
                                  target_ulong val)
 {
-    env->xmfrm = val;
+    env->xmfrm = val & 0x7;
     return RISCV_EXCP_NONE;
 }
 
@@ -894,7 +897,7 @@ static RISCVException read_xmsaten(CPURISCVState *env, int csrno,
 static RISCVException write_xmsaten(CPURISCVState *env, int csrno,
                                  target_ulong val)
 {
-    env->xmsaten = val;
+    env->xmsaten = val & 0x1;
     return RISCV_EXCP_NONE;
 }
 
@@ -1747,6 +1750,9 @@ static RISCVException write_mstatus(CPURISCVState *env, int csrno,
     }
     if (riscv_has_ext(env, RVV)) {
         mask |= MSTATUS_VS;
+    }
+    if (riscv_cpu_cfg(env)->ext_matrix) {
+        mask |= MSTATUS_MS;
     }
 
     if (xl != MXL_RV32 || env->debugger) {
