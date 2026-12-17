@@ -1321,12 +1321,12 @@ static void fwmmacc_h_impl(void *md, void *ms1, void *ms2,
  *  - Existing fwmmacc helpers implement widening fp16->fp32 and fp32->fp64.
  *  - XSAI proposal-12 do not support widening macc for 64b now.
  */
-static void mmext_mfmacc_h(void *md, void *ms1, void *ms2, CPURISCVState *env)
+static void G_GNUC_UNUSED mmext_mfmacc_h(void *md, void *ms1, void *ms2, CPURISCVState *env)
 {
     fmmacc_h_impl(md, ms1, ms2, env, 0);
 }
 
-static void mmext_mfmacc_s(void *md, void *ms1, void *ms2, CPURISCVState *env)
+static void G_GNUC_UNUSED mmext_mfmacc_s(void *md, void *ms1, void *ms2, CPURISCVState *env)
 {
     fmmacc_s_impl(md, ms1, ms2, env);
 }
@@ -1336,7 +1336,7 @@ static void mmext_mfmacc_s(void *md, void *ms1, void *ms2, CPURISCVState *env)
 //     fmmacc_d_impl(md, ms1, ms2, env);
 // }
 
-static void mmext_mfmacc_s_h(void *md, void *ms1, void *ms2, CPURISCVState *env)
+static void G_GNUC_UNUSED mmext_mfmacc_s_h(void *md, void *ms1, void *ms2, CPURISCVState *env)
 {
     fwmmacc_h_impl(md, ms1, ms2, env);
 }
@@ -1347,7 +1347,7 @@ static void mmext_mfmacc_s_h(void *md, void *ms1, void *ms2, CPURISCVState *env)
 // }
 
 /* BF16 inputs, FP32 accumulator: md = md + bf16(ms1) * bf16(ms2) */
-static void mmext_mfmacc_s_bf16(void *md, void *ms1, void *ms2, CPURISCVState *env)
+static void G_GNUC_UNUSED mmext_mfmacc_s_bf16(void *md, void *ms1, void *ms2, CPURISCVState *env)
 {
     uint32_t i, j, k;
     uint32_t temp, psum;
@@ -1381,7 +1381,7 @@ static inline uint32_t tf32_trunc(uint32_t f32bits)
     return f32bits & 0xFFFFE000u;
 }
 
-static void mmext_mfmacc_s_tf32(void *md, void *ms1, void *ms2, CPURISCVState *env)
+static void G_GNUC_UNUSED mmext_mfmacc_s_tf32(void *md, void *ms1, void *ms2, CPURISCVState *env)
 {
     uint32_t i, j, k;
     uint32_t temp, psum;
@@ -1908,6 +1908,8 @@ static unsigned mmext_arith_bits(uint32_t type_code)
         return 4;
     case MCFG_TC_INT8:
     case MCFG_TC_UINT8:
+    case MCFG_TC_FP8E5M2:
+    case MCFG_TC_FP8E4M3:
         return 8;
     case MCFG_TC_FP16:
     case MCFG_TC_BF16:
@@ -1943,7 +1945,7 @@ static bool mmext_arith_config_ok(CPURISCVState *env,
                    type_c == MCFG_TC_INT32;
     bool fp = type_a == type_b &&
         ((type_c == MCFG_TC_FP32 &&
-          type_a >= MCFG_TC_FP16 && type_a <= MCFG_TC_FP32) ||
+          type_a >= MCFG_TC_FP8E5M2 && type_a <= MCFG_TC_FP32) ||
          (type_c == MCFG_TC_FP16 && type_a == MCFG_TC_FP16));
 
     return (integer || fp) &&
@@ -2059,6 +2061,81 @@ static void mmext_arith_integer_macc(void *md, void *ms1, void *ms2,
     }
 }
 
+static uint32_t mmext_arith_float(uint32_t value, uint32_t type_code,
+                                  float_status *status)
+{
+    switch (type_code) {
+    case MCFG_TC_FP8E4M3:
+        return mxfp_decode_bits((uint8_t)value, MXFP_FORMAT_E4M3);
+    case MCFG_TC_FP8E5M2:
+        return mxfp_decode_bits((uint8_t)value, MXFP_FORMAT_E5M2);
+    case MCFG_TC_FP16:
+        return float16_to_float32(value, true, status);
+    case MCFG_TC_BF16:
+        return bfloat16_to_float32(value, status);
+    case MCFG_TC_TF32:
+        return value & 0xffffe000;
+    case MCFG_TC_FP32:
+        return value;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static void mmext_floating_dot(CPURISCVState *env, uint8_t *c, unsigned j,
+                               const uint8_t *a, const uint8_t *b,
+                               uint32_t input_type, uint32_t dest_type,
+                               float_status *status)
+{
+    unsigned input_bits = mmext_arith_bits(input_type);
+    unsigned dest_bits = mmext_arith_bits(dest_type);
+    uint32_t sum = mmext_arith_get(c, j, dest_bits);
+
+    for (unsigned k = 0; k < env->mtilek; k++) {
+        uint32_t av = mmext_arith_get(a, k, input_bits);
+        uint32_t bv = mmext_arith_get(b, k, input_bits);
+
+        if (dest_type == MCFG_TC_FP16) {
+            sum = float16_muladd(av, bv, sum, 0, status);
+        } else {
+            sum = float32_muladd(mmext_arith_float(av, input_type, status),
+                                 mmext_arith_float(bv, input_type, status),
+                                 sum, 0, status);
+        }
+    }
+    mmext_arith_set(c, j, dest_bits, sum);
+}
+
+static void mmext_arith_floating_macc(void *md, void *ms1, void *ms2,
+                                      uint32_t type_a, uint32_t type_c,
+                                      CPURISCVState *env, uintptr_t ra)
+{
+    static const FloatRoundMode rounding[] = {
+        float_round_nearest_even, float_round_to_zero, float_round_down,
+        float_round_up, float_round_ties_away,
+    };
+    float_status status = env->fp_status;
+
+    if (env->xmfrm >= ARRAY_SIZE(rounding)) {
+        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, ra);
+    }
+    set_float_exception_flags(0, &status);
+    set_float_rounding_mode(rounding[env->xmfrm], &status);
+
+    for (unsigned i = 0; i < env->mtilem; i++) {
+        uint8_t *out = (uint8_t *)md + i * get_mrows(env) * sizeof(uint32_t);
+        const uint8_t *left = (uint8_t *)ms1 + i * get_rlenb(env);
+
+        for (unsigned j = 0; j < env->mtilen; j++) {
+            const uint8_t *right = (uint8_t *)ms2 + j * get_rlenb(env);
+            mmext_floating_dot(env, out, j, left, right,
+                               type_a, type_c, &status);
+        }
+    }
+    env->xmfflags |= riscv_cpu_get_fflags_from_softfloat(
+        get_float_exception_flags(&status));
+}
+
 /* ------------ Unified mmacc for XSAI proposal-12 ------------ */
 
 void helper_mmacc(void *md, void *ms1, void *ms2,
@@ -2067,11 +2144,12 @@ void helper_mmacc(void *md, void *ms1, void *ms2,
 {
     uint32_t type_a, type_b, type_c;
     uint32_t table_a, table_b, table_c;
+    uintptr_t ra = GETPC();
 
     if (!mmext_decode_mcfg(env, (uint32_t)ms1_idx, &type_a, &table_a) ||
         !mmext_decode_mcfg(env, (uint32_t)ms2_idx, &type_b, &table_b) ||
         !mmext_decode_mcfg(env, (uint32_t)md_idx, &type_c, &table_c)) {
-        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
+        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, ra);
     }
 
     if (table_a == 1 || table_b == 1) {
@@ -2102,7 +2180,7 @@ void helper_mmacc(void *md, void *ms1, void *ms2,
             env->mtilek >
                 (type_a == MCFG_TC_MXFP4 ? 2 * get_rlenb(env) :
                  get_rlenb(env))) {
-            riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
+            riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, ra);
         }
 
         if (type_a == MCFG_TC_MXFP4) {
@@ -2118,11 +2196,11 @@ void helper_mmacc(void *md, void *ms1, void *ms2,
     }
 
     if (table_a != 0 || table_b != 0 || table_c != 0) {
-        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
+        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, ra);
     }
 
     if (!mmext_arith_config_ok(env, type_a, type_b, type_c)) {
-        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
+        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, ra);
     }
 
     if (type_a <= MCFG_TC_UINT8) {
@@ -2130,30 +2208,8 @@ void helper_mmacc(void *md, void *ms1, void *ms2,
         return;
     }
 
-    if (type_a == MCFG_TC_FP16 && type_b == MCFG_TC_FP16 && type_c == MCFG_TC_FP16) {
-        mmext_mfmacc_h(md, ms1, ms2, env);
-        return;
-    }
-    if (type_a == MCFG_TC_FP16 && type_b == MCFG_TC_FP16 && type_c == MCFG_TC_FP32) {
-        mmext_mfmacc_s_h(md, ms1, ms2, env);
-        return;
-    }
-    if (type_a == MCFG_TC_BF16 && type_b == MCFG_TC_BF16 && type_c == MCFG_TC_FP32) {
-        mmext_mfmacc_s_bf16(md, ms1, ms2, env);
-        return;
-    }
-    if (type_a == MCFG_TC_TF32 && type_b == MCFG_TC_TF32 && type_c == MCFG_TC_FP32) {
-        mmext_mfmacc_s_tf32(md, ms1, ms2, env);
-        return;
-    }
-    if (type_a == MCFG_TC_FP32 && type_b == MCFG_TC_FP32 && type_c == MCFG_TC_FP32) {
-        mmext_mfmacc_s(md, ms1, ms2, env);
-        return;
-    }
+    mmext_arith_floating_macc(md, ms1, ms2, type_a, type_c, env, ra);
 
-    /* Add more type macc here ... */
-    printf("Unsupported mmacc type combination: A=%u, B=%u, C=%u\n", type_a, type_b, type_c);
-    return;
 }
 
 void HELPER(sync_skip)(CPURISCVState *env) {
