@@ -368,13 +368,13 @@ static void init_path_manager(MachineState *machine)
                 g_list_index(s->simpoint_info.cpt_instructions, iterator->data);
 
             g_string_printf(
-                checkpoint_path, "%s/%d/_ %d _%s.gz", (char *)base_output_path,
+                checkpoint_path, "%s/%d/_ %d _%s.zstd", (char *)base_output_path,
                 GPOINTER_TO_INT(iterator->data),
                 GPOINTER_TO_INT(iterator->data),
                 ((GString *)(g_list_nth(s->simpoint_info.weights, data_position)->data))
                     ->str);
             info_report("Serializer initfinish");
-            // base_path/cpt_instruction_limit/_CptInstructionLimit_weights.gz
+            // base_path/cpt_instruction_limit/_CptInstructionLimit_weights.zstd
             info_report("Checkpoint path: %s", checkpoint_path->str);
 
             s->path_manager.checkpoint_path_list =
