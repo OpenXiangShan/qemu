@@ -16,11 +16,12 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define NEMU_TRAP_MASK 0xfff07fff
 #define DISABLE_TIME_INTR 0x100
 #define NOTIFY_PROFILER 0x101
+#define NOTIFY_WORKLOAD_EXIT 0x102
 
 typedef enum ProfilingState {
     PROFILING_WAITING,
-    PROFILING_STARTING,
     PROFILING_ACTIVE,
+    PROFILING_FINISHED,
 } ProfilingState;
 
 typedef struct {
@@ -88,7 +89,6 @@ typedef struct BasicBlockExecCount {
     uint64_t exec_id;
 } BasicBlockExecCount_t;
 
-static qemu_plugin_id_t plugin_id;
 static ProfilingInfo_t profiling_info;
 static ProfilingControl_t profiling_control;
 static struct qemu_plugin_scoreboard *score_board;
@@ -213,23 +213,6 @@ static inline void score_board_record_inject_before_tb_exec(
         0);
 }
 
-static void enable_profiling(void *userdata)
-{
-    if (profiling_control.state != PROFILING_STARTING) {
-        return;
-    }
-
-    init_bbv_file(profiling_info.path.target_path,
-                  profiling_info.path.workload_path);
-    init_score_board();
-    profiling_control.state = PROFILING_ACTIVE;
-
-    qemu_plugin_register_vcpu_tb_trans_cb(plugin_id, vcpu_tb_trans, NULL);
-    qemu_plugin_register_atexit_cb(plugin_id, profiling_exit, NULL);
-
-    printf("PLUGIN: workload loaded, profiling enabled\n");
-}
-
 static void vcpu_init(unsigned int vcpu_index, void *userdata)
 {
     g_autoptr(GArray) registers = qemu_plugin_get_registers();
@@ -302,8 +285,22 @@ static void nemu_trap_check(unsigned int vcpu_index, void *userdata)
                     profiling_control.state);
             return;
         }
-        profiling_control.state = PROFILING_STARTING;
-        qemu_plugin_reset(plugin_id, enable_profiling, NULL);
+        /* The marker ends its TB. Start counting at the next TB. */
+        init_bbv_file(profiling_info.path.target_path,
+                      profiling_info.path.workload_path);
+        profiling_control.state = PROFILING_ACTIVE;
+        return;
+    case NOTIFY_WORKLOAD_EXIT:
+        if (profiling_control.state == PROFILING_ACTIVE) {
+            profiling_control.state = PROFILING_FINISHED;
+            if (profiling_control.per_bb_vector_instr_count > 0) {
+                output_bbv_vector();
+            }
+            if (gzclose(profiling_control.bbv_file) != Z_OK) {
+                fprintf(stderr, "profilingv2: failed to close BBV\n");
+            }
+            profiling_control.bbv_file = NULL;
+        }
         return;
     default:
         return;
@@ -324,11 +321,6 @@ static inline void try_inject_nemu_trap_check(struct qemu_plugin_tb *tb, uint64_
                                                    GUINT_TO_POINTER(data));
         }
     }
-}
-
-static void waiting_vcpu_tb_trans(struct qemu_plugin_tb *tb, void *userdata)
-{
-    try_inject_nemu_trap_check(tb, qemu_plugin_tb_n_insns(tb));
 }
 
 static inline void score_board_record_inject_before_insn_exec(struct qemu_plugin_tb *tb, uint64_t tb_instrs) {
@@ -396,7 +388,7 @@ static void try_output_to_bb_file(void)
 
 // first normal exec, whole block could be executed
 static void vcpu_tb_exec(unsigned int cpu_index, void *userdata) {
-    if (cpu_index != 0) {
+    if (cpu_index != 0 || profiling_control.state != PROFILING_ACTIVE) {
         return;
     }
 
@@ -452,7 +444,7 @@ static void rollback_instr_counter(
 }
 
 static void vcpu_tb_middle_exit_exec(unsigned int cpu_index, void *udata) {
-    if (cpu_index != 0) {
+    if (cpu_index != 0 || profiling_control.state != PROFILING_ACTIVE) {
         return;
     }
 
@@ -540,20 +532,19 @@ static void vcpu_tb_trans(struct qemu_plugin_tb *tb, void *userdata) {
                                          QEMU_PLUGIN_CB_NO_REGS, (void *)bb_cnt);
 
     score_board_record_inject_before_insn_exec(tb, tb_instrs);
+    try_inject_nemu_trap_check(tb, tb_instrs);
 }
 
 
 static void profiling_exit(void *userdata) {
-    if (profiling_control.state == PROFILING_ACTIVE) {
-        if (profiling_control.per_bb_vector_instr_count > 0) {
-            output_bbv_vector();
-        }
-
+    if (profiling_control.state == PROFILING_FINISHED) {
         fprintf(stderr,
                 "SimPoint profiling exit, total guest instructions = %ld, "
                 "total profiling instrs = %ld\n",
                 profiling_control.profiling_instr_counts,
                 profiling_control.profiling_instr_counts);
+    } else if (profiling_control.state == PROFILING_ACTIVE) {
+        fprintf(stderr, "profilingv2: missing CPU0 workload exit marker\n");
     } else {
         fprintf(stderr,
                 "profilingv2: profiling never started; no BBV produced\n");
@@ -585,7 +576,6 @@ static void profiling_exit(void *userdata) {
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
                                            const qemu_info_t *info, int argc,
                                            char **argv) {
-    plugin_id = id;
 
     if (!info->system_emulation ||
         !g_str_has_prefix(info->target_name, "riscv")) {
@@ -622,7 +612,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     a0_registers = g_new0(struct qemu_plugin_register *, a0_register_count);
 
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init, NULL);
-    qemu_plugin_register_vcpu_tb_trans_cb(id, waiting_vcpu_tb_trans, NULL);
+    init_score_board();
+    qemu_plugin_register_vcpu_tb_trans_cb(id, vcpu_tb_trans, NULL);
 
     qemu_plugin_register_atexit_cb(id, profiling_exit, NULL);
 
