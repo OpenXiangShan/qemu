@@ -50,7 +50,7 @@ bool serialize_pmem(uint64_t inst_count, int using_gcpt_mmio,
         }
         info_report("prepare for generate checkpoint path %s inst_count %ld pmem_size %ld", filepath, inst_count, guest_pmem_size);
     }else if(ns->nemu_args.checkpoint_mode==UniformCheckpointing || ns->nemu_args.checkpoint_mode == SyncUniformCheckpoint){
-        if (snprintf(filepath, sizeof(filepath), "%s/%ld/_%ld_.gz",
+        if (snprintf(filepath, sizeof(filepath), "%s/%ld/_%ld_.zstd",
                      ns->path_manager.uniform_path->str, inst_count,
                      inst_count) >= sizeof(filepath)) {
             error_report("uniform checkpoint path is too long");
@@ -310,7 +310,7 @@ __attribute_maybe_unused__ void serializeRegs(int cpu_index, char *buffer, singl
     info_report("Writting pc registers to checkpoint memory: %lx", env->pc);
 
     buffer_offset = cpt_percpu_layout->mode_cpt_addr;
-    memcpy(buffer + buffer_offset, &env->priv, 8);
+    memcpy(buffer + buffer_offset, &priv, sizeof(priv));
     info_report("Writting priv mode to checkpoint memory: %x", env->priv);
 
     uint64_t tmp_mtime_cmp;
@@ -374,6 +374,7 @@ int cpt_header_encode(void *gcpt_mmio, checkpoint_header *cpt_header, single_cor
   if (cpt_header == NULL) {
     cpt_header = &default_cpt_header;
   }
+  cpt_header->cpu_num = MACHINE(qdev_get_machine())->smp.cpus;
   if (cpt_memlayout == NULL) {
     cpt_memlayout = &default_cpt_percpu_layout;
   }

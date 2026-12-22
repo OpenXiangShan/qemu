@@ -31,19 +31,8 @@ static bool trans_nemu_trap(DisasContext *ctx, arg_nemu_trap *a)
     ctx->base.is_jmp = DISAS_TOO_MANY;
     return true;
 }
-
-static bool trans_old_nemu_trap(DisasContext *ctx, arg_nemu_trap *a)
-{
-    gen_helper_nemu_trap(tcg_env, cpu_gpr[10]);
-    return true;
-}
 #else
 static bool trans_nemu_trap(DisasContext *ctx, arg_nemu_trap *a)
-{
-    return false;
-}
-
-static bool trans_old_nemu_trap(DisasContext *ctx, arg_nemu_trap *a)
 {
     return false;
 }

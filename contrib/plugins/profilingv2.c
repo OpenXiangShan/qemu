@@ -13,6 +13,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define NO_LOG
 
 #define NEMU_TRAP_INSN 0x0000006b
+#define NEMU_TRAP_MASK 0xfff07fff
 #define DISABLE_TIME_INTR 0x100
 #define NOTIFY_PROFILER 0x101
 
@@ -316,7 +317,8 @@ static inline void try_inject_nemu_trap_check(struct qemu_plugin_tb *tb, uint64_
 
         uint32_t size = qemu_plugin_insn_data(insn, &data, sizeof(uint32_t));
         assert(size == sizeof(uint32_t) || size == sizeof(uint16_t));
-        if (size == sizeof(uint32_t) && data == NEMU_TRAP_INSN) {
+        if (size == sizeof(uint32_t) &&
+            (data & NEMU_TRAP_MASK) == NEMU_TRAP_INSN) {
             qemu_plugin_register_vcpu_insn_exec_cb(insn, nemu_trap_check,
                                                    QEMU_PLUGIN_CB_R_REGS,
                                                    GUINT_TO_POINTER(data));
