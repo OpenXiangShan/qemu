@@ -2,6 +2,7 @@
 #define HW_RISCV_NEMU_H
 
 #include "hw/core/boards.h"
+#include "qemu/units.h"
 #include "hw/riscv/riscv_hart.h"
 #include "hw/core/sysbus.h"
 #include "stdint.h"
@@ -9,6 +10,7 @@
 
 #define NEMU_CPUS_MAX 128
 #define NEMU_CPUS_MIN 1
+#define NEMU_GCPT_SIZE (NEMU_CPUS_MAX * MiB)
 
 #define TYPE_NEMU_MACHINE MACHINE_TYPE_NAME("nemu")
 typedef struct NEMUState NEMUState;

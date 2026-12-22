@@ -209,37 +209,33 @@ serialize(uint64_t memory_addr, int cpu_idx, int cpus, uint64_t inst_count)
     checkpoint_header cpt_header = default_cpt_header;
     single_core_rvgc_rvv_rvh_memlayout cpt_percpu_layout =
         single_core_rvgcvh_default_memlayout;
-    uint64_t serialize_reg_base_addr;
-    bool using_gcpt_mmio = false;
-    char *hardware_status_buffer = (char *)ns->gcpt_memory;
+    char *buffer = ns->gcpt_memory;
+    uint64_t offset = memory_addr - BOOT_CODE;
 
-    cpt_header.cpu_num = ms->smp.cpus;
-
-#ifdef USING_PROTOBUF
-
-
-    serialize_reg_base_addr =
-        (uint64_t)cpt_header.cpt_offset + (uint64_t)hardware_status_buffer;
-
-    cpt_header_encode(hardware_status_buffer, &cpt_header, &cpt_percpu_layout);
-#else
-    serialize_reg_base_addr = (uint64_t)hardware_status_buffer;
-
+    cpt_header.cpu_num = cpus;
+#ifndef USING_PROTOBUF
+    cpt_header.cpt_offset = 0;
 #endif
-
+    size_t size = cpt_header.cpt_offset + cpus * cpt_header.single_core_size;
+    if (size > NEMU_GCPT_SIZE || offset > ms->ram_size ||
+        size > ms->ram_size - offset) {
+        error_report("Checkpoint state (%zu bytes) exceeds GCPT buffer or RAM",
+                     size);
+        exit(EXIT_FAILURE);
+    }
+#ifdef USING_PROTOBUF
+    if (!cpt_header_encode(buffer, &cpt_header, &cpt_percpu_layout)) {
+        error_report("Failed to encode checkpoint header");
+        exit(EXIT_FAILURE);
+    }
+#endif
     for (int i = 0; i < cpus; i++) {
-        serializeRegs(i, (char *)(serialize_reg_base_addr + i * (1024 * 1024)),
-                      &cpt_percpu_layout, cpt_header.cpu_num, global_mtime);
-        info_report("buffer %d serialize success, start addr %lx", i,
-                    serialize_reg_base_addr + (i * 1024 * 1024));
+        serializeRegs(i, buffer + cpt_header.cpt_offset +
+                      i * cpt_header.single_core_size, &cpt_percpu_layout,
+                      cpus, global_mtime);
     }
-
-    if (!using_gcpt_mmio) {
-        physical_memory_write(memory_addr, hardware_status_buffer,
-                              cpt_header.cpt_offset + 1024 * 1024 * cpus);
-    }
-    return serialize_pmem(inst_count, false, hardware_status_buffer,
-                          cpt_header.cpt_offset + 1024 * 1024 * cpus);
+    physical_memory_write(memory_addr, buffer, size);
+    return serialize_pmem(inst_count, false, buffer, size);
 }
 
 static inline bool simpoint_hart0_driven(NEMUState *ns)

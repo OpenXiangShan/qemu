@@ -90,7 +90,7 @@ static const MemMapEntry nemu_memmap[] = {
     [NEMU_PLIC] = { 0x3c000000, 0x4000000 },
     [NEMU_CLINT] = { 0x38000000, 0x10000 },
     [NEMU_UART0] = { 0x310b0000, 0x10000 },
-    [NEMU_GCPT] = { 0x50000000, 0x8000000 },
+    [NEMU_GCPT] = { 0x50000000, NEMU_GCPT_SIZE },
     [NEMU_DRAM] = { 0x80000000, 0x0 },
 };
 
