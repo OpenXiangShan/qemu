@@ -67,18 +67,31 @@ void helper_nemu_trap(CPURISCVState *env, target_ulong a0) {
         printf("Notify cpu index %d nemu_trap get insns %ld get worklaod exit\n",
         cs->cpu_index, env->profiling_insns);
 
-        ns->cpt_func.try_take_cpt(ns, env->profiling_insns, cs->cpu_index, true);
-
-        if (g_atomic_int_compare_and_exchange(
-                &ns->sync_info.online[cs->cpu_index], 1, 0)) {
-            g_atomic_int_add(&ns->sync_info.online_cpus, -1);
+        /* Join any new barrier before going offline under the same lock. */
+        for (;;) {
+            ns->cpt_func.try_take_cpt(ns, env->profiling_insns,
+                                      cs->cpu_index, true);
+            bql_lock();
+            if (!g_atomic_int_get(&ns->sync_info.rendezvous_active)) {
+                if (g_atomic_int_compare_and_exchange(
+                        &ns->sync_info.online[cs->cpu_index], 1, 0)) {
+                    g_atomic_int_add(&ns->sync_info.online_cpus, -1);
+                }
+                bql_unlock();
+                break;
+            }
+            bql_unlock();
         }
-
-
     } else if(a0 == GOOD_TRAP){
         // exit when in simpoint profiling or normal running
         if (ns->sync_info.cpus > 1) {
-            while (g_atomic_int_get(&ns->sync_info.online_cpus) != 0) {}
+            while (g_atomic_int_get(&ns->sync_info.online_cpus) != 0) {
+                /* A peer may already have stopped after the last snapshot. */
+                if (check_exit(env->profiling_insns)) {
+                    return;
+                }
+                g_thread_yield();
+            }
         }
         printf("Hit GOOD TRAP\n");
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);

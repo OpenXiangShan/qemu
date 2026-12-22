@@ -255,26 +255,16 @@ static inline int sync_multicore(NEMUState *ns, uint64_t icount, int cpu_idx, in
         return WAIT;
     }
 
-    /* BBVs count hart 0 only. Only hart 0 initiates a SimPoint rendezvous when
-     * sync_interval == 0; faster peers are paced outside the barrier while
-     * hart 0 is running so they cannot race to workload exit, yet immediately
-     * resume if hart 0 halts in WFI and needs a peer/timer wakeup. */
+    /* Pace peers without blocking guest work that hart 0 may poll for. */
     if (simpoint_hart0_driven(ns)) {
         uint64_t limit = ns->cpt_func.get_cpt_limit_instructions(ns);
         if (cpu_idx == 0) {
             return (icount - ns->sync_info.kernel_insns[0]) >= limit
                        ? WAIT : RUNNING;
         }
-        if ((icount - ns->sync_info.kernel_insns[cpu_idx]) >= limit) {
-            while (!g_atomic_int_get(&ns->sync_info.rendezvous_active) &&
-                   !qatomic_read(&ns->cs_vec[0]->halted) &&
-                   g_atomic_int_get(&ns->sync_info.online_cpus) == ns->sync_info.cpus &&
-                   !g_atomic_int_get(&simpoint_checkpoint_exit)) {
-                g_usleep(50);
-            }
-            if (g_atomic_int_get(&ns->sync_info.rendezvous_active)) {
-                return WAIT;
-            }
+        if ((icount - ns->sync_info.kernel_insns[cpu_idx]) >= limit &&
+            !qatomic_read(&ns->cs_vec[0]->halted)) {
+            g_thread_yield();
         }
         return RUNNING;
     }
@@ -320,17 +310,17 @@ static void try_sync(NEMUState* ns, uint64_t icount, int cpu_idx,
                              bool exit_sync_period, bool *sync_end)
 {
     if (sync_multicore(ns, icount, cpu_idx, exit_sync_period) == WAIT) {
+        /* Recheck membership under the same lock as workload exit. */
+        bql_lock();
+        if (g_atomic_int_get(&ns->sync_info.online_cpus) !=
+            ns->sync_info.cpus) {
+            bql_unlock();
+            return;
+        }
         ns->sync_info.workload_insns[cpu_idx] = icount;
         /* A generation prevents arrivals leaking into the next barrier. */
         int my_gen = g_atomic_int_get(&ns->sync_info.barrier_gen);
-        int arrived = g_atomic_int_add(&ns->sync_info.barrier_arrive, 1) + 1;
-        bool is_leader = (arrived == ns->sync_info.cpus);
-        bool is_initiator = simpoint_hart0_driven(ns) ? (cpu_idx == 0) : (arrived == 1);
-        g_assert(arrived <= ns->sync_info.cpus);
-        if (is_initiator) {
-            /* Serialize timer changes and kicks with the WFI idle check and
-             * halt_cond wait. Never hold BQL while spinning at the barrier. */
-            bql_lock();
+        if (++ns->sync_info.barrier_arrive == 1) {
             cpu_disable_ticks();
             set_global_mtime();
             g_atomic_int_set(&ns->sync_info.rendezvous_active, 1);
@@ -340,15 +330,10 @@ static void try_sync(NEMUState* ns, uint64_t icount, int cpu_idx,
                                      RUN_ON_CPU_HOST_INT(my_gen));
                 }
             }
-            bql_unlock();
-            g_atomic_int_set(&ns->sync_info.barrier_ready, 1);
         }
-        if (is_leader) {
-            while (!g_atomic_int_get(&ns->sync_info.barrier_ready)) {
-                cpu_relax();
-            }
-            *sync_end = true;
-        } else {
+        *sync_end = ns->sync_info.barrier_arrive == ns->sync_info.cpus;
+        bql_unlock();
+        if (!*sync_end) {
             while (g_atomic_int_get(&ns->sync_info.barrier_gen) == my_gen) {
                 cpu_relax();
             }
@@ -356,12 +341,14 @@ static void try_sync(NEMUState* ns, uint64_t icount, int cpu_idx,
     }
 }
 
-void check_exit(uint64_t icount) {
-    if (simpoint_checkpoint_exit) {
-        // exit;
+bool check_exit(uint64_t icount)
+{
+    if (g_atomic_int_get(&simpoint_checkpoint_exit)) {
         printf("icount instructions = %ld\n", icount);
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
+        return true;
     }
+    return false;
 }
 
 __attribute_maybe_unused__ static inline void multicore_try_take_cpt(NEMUState* ns, uint64_t icount, int cpu_idx,
@@ -406,11 +393,10 @@ __attribute_maybe_unused__ static inline void multicore_try_take_cpt(NEMUState* 
         /* Reset arrivals before releasing peers into the next generation. */
         bql_lock();
         cpu_enable_ticks();
-        bql_unlock();
         g_atomic_int_set(&ns->sync_info.rendezvous_active, 0);
-        g_atomic_int_set(&ns->sync_info.barrier_ready, 0);
-        g_atomic_int_set(&ns->sync_info.barrier_arrive, 0);
+        ns->sync_info.barrier_arrive = 0;
         g_atomic_int_add(&ns->sync_info.barrier_gen, 1);
+        bql_unlock();
     }
 
     check_exit(icount);
@@ -450,7 +436,6 @@ static void sync_init(NEMUState *ns, gint cpus){
 
     ns->sync_info.barrier_arrive = 0;
     ns->sync_info.barrier_gen = 0;
-    ns->sync_info.barrier_ready = 0;
     ns->sync_info.rendezvous_active = 0;
 }
 
