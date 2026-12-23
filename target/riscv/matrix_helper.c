@@ -62,16 +62,6 @@ static void _qemu_mtrace_acc32(const char *tag, void *md,
 #endif /* MMAT_TRACE */
 
 /* Matrix Config helpers */
-void helper_msettilek(CPURISCVState *env, target_ulong s1)
-{
-    env->mtilek = s1;
-}
-
-void helper_msettilem(CPURISCVState *env, target_ulong s1)
-{
-    env->mtilem = s1;
-}
-
 void helper_msettilen(CPURISCVState *env, target_ulong s1)
 {
     env->mtilen = s1;
@@ -629,25 +619,6 @@ GEN_MMEXT_ST_HELPER(mscte32, st_w, 2, MAT_C, true)
 GEN_MMEXT_ST_HELPER(mscte64, st_d, 3, MAT_C, true)
 
 /* ----------- Unified matrix load/store for XSAI proposal-12 ----------- */
-typedef enum McfgTypeCode {
-    MCFG_TC_INT4      = 0x0,
-    MCFG_TC_UINT4     = 0x1,
-    MCFG_TC_INT8      = 0x2,
-    MCFG_TC_UINT8     = 0x3,
-    MCFG_TC_INT32     = 0x4,
-    MCFG_TC_NVFP4     = 0x5,
-    MCFG_TC_MXFP4     = 0x6,
-    MCFG_TC_FP8E5M2   = 0x7,
-    MCFG_TC_FP8E4M3   = 0x8,
-    MCFG_TC_FP16      = 0x9,
-    MCFG_TC_BF16      = 0xa,
-    MCFG_TC_TF32      = 0xb,
-    MCFG_TC_FP32      = 0xc,
-    MCFG_TC_FP2PACK4  = 0xd,
-    MCFG_TC_FP2PACK5  = 0xe,
-    MCFG_TC_RESERVED  = 0xf,
-} McfgTypeCode;
-
 static bool mmext_mcfg_supported(target_ulong cfg)
 {
     unsigned value = cfg & 0xff;
@@ -1954,8 +1925,34 @@ static bool mmext_arith_config_ok(CPURISCVState *env,
            mmext_arith_shape_ok(env, MAT_C, mmext_arith_bits(type_c));
 }
 
-static uint32_t mmext_arith_get(const uint8_t *row, unsigned column,
-                                unsigned bits)
+/*
+ * Keep these definitions in source order with a 128-byte aligned object
+ * section so mmext_arith_get retains the baseline alignment; its cache-line
+ * placement matters to the generic int4 path.  The attributes do not change
+ * generated instruction sequences, only their placement.
+ */
+#if defined(__GNUC__) && !defined(__clang__)
+#define MMEXT_NO_REORDER __attribute__((no_reorder))
+#define MMEXT_NO_REORDER_ALIGNED __attribute__((no_reorder, aligned(128)))
+#else
+#define MMEXT_NO_REORDER
+#define MMEXT_NO_REORDER_ALIGNED
+#endif
+
+void MMEXT_NO_REORDER_ALIGNED
+helper_msettilek(CPURISCVState *env, target_ulong s1)
+{
+    env->mtilek = s1;
+}
+
+void MMEXT_NO_REORDER
+helper_msettilem(CPURISCVState *env, target_ulong s1)
+{
+    env->mtilem = s1;
+}
+
+static uint32_t MMEXT_NO_REORDER
+mmext_arith_get(const uint8_t *row, unsigned column, unsigned bits)
 {
     switch (bits) {
     case 4:
@@ -2050,6 +2047,13 @@ static void mmext_arith_integer_macc(void *md, void *ms1, void *ms2,
                                      uint32_t type_a, uint32_t type_b,
                                      CPURISCVState *env)
 {
+    if (!env->xmsaten &&
+        type_a >= MCFG_TC_INT8 && type_a <= MCFG_TC_UINT8 &&
+        type_b >= MCFG_TC_INT8 && type_b <= MCFG_TC_UINT8) {
+        mmext_mmacc_i8_fast(md, ms1, ms2, type_a, type_b, env);
+        return;
+    }
+
     for (unsigned i = 0; i < env->mtilem; i++) {
         uint8_t *out = (uint8_t *)md + i * get_mrows(env) * sizeof(uint32_t);
         const uint8_t *left = (uint8_t *)ms1 + i * get_rlenb(env);

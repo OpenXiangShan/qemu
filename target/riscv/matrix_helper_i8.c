@@ -1,0 +1,147 @@
+#include "qemu/osdep.h"
+#include "qemu/bswap.h"
+#include "qemu/host-utils.h"
+#include "cpu.h"
+#include "internals.h"
+
+#if defined(CONFIG_AVX2_OPT) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+#include "host/cpuinfo.h"
+#endif
+
+/*
+ * Out-of-line typed kernels for the non-saturating 8-bit integer mmacc fast
+ * path.  The eligibility gate stays in matrix_helper.c; this file owns the
+ * type dispatch and both the portable C and AVX2 kernels, away from
+ * helper_mmacc so its generic integer and floating paths keep their layout.
+ *
+ * Rows use the actual A/B byte stride, C uses the existing little-endian
+ * 32-bit accesses and wraps modulo 2^32 like the generic path, and only
+ * active i/j elements are written.  Every 8-bit product is exact in int32_t.
+ * The AVX2 path widens 16 bytes to 16 x int16 (sign or zero extended) before
+ * VPMADDWD, so it does not use the saturating VPMADDUBSW; the K tail uses
+ * scalar code and never reads past k.  K < 16 and systems without runtime
+ * AVX2 use the typed C kernels.
+ */
+#define MMEXT_I8_MACC_C(NAME, A_TYPE, B_TYPE) \
+    static void __attribute__((noinline)) NAME( \
+        uint8_t *restrict md, const uint8_t *ms1, \
+        const uint8_t *ms2, size_t m, size_t n, size_t k, \
+        size_t c_stride, size_t ab_stride) \
+    { \
+        for (size_t i = 0; i < m; i++) { \
+            const A_TYPE *a = (const A_TYPE *)(ms1 + i * ab_stride); \
+            uint8_t *out = md + i * c_stride; \
+            for (size_t j = 0; j < n; j++) { \
+                const B_TYPE *b = (const B_TYPE *)(ms2 + j * ab_stride); \
+                uint32_t acc = ldl_le_p(out + j * sizeof(uint32_t)); \
+                for (size_t kk = 0; kk < k; kk++) { \
+                    acc += (uint32_t)((int32_t)a[kk] * (int32_t)b[kk]); \
+                } \
+                stl_le_p(out + j * sizeof(uint32_t), acc); \
+            } \
+        } \
+    }
+
+MMEXT_I8_MACC_C(mmext_macc_i8_i8_c, int8_t, int8_t)
+MMEXT_I8_MACC_C(mmext_macc_i8_u8_c, int8_t, uint8_t)
+MMEXT_I8_MACC_C(mmext_macc_u8_i8_c, uint8_t, int8_t)
+MMEXT_I8_MACC_C(mmext_macc_u8_u8_c, uint8_t, uint8_t)
+#undef MMEXT_I8_MACC_C
+
+#if defined(CONFIG_AVX2_OPT) && (defined(__x86_64__) || defined(__i386__))
+#define MMEXT_I8_MACC_AVX2(NAME, A_TYPE, B_TYPE, CVT_A, CVT_B) \
+    static void __attribute__((noinline, target("avx2"))) NAME( \
+        uint8_t *restrict md, const uint8_t *ms1, \
+        const uint8_t *ms2, size_t m, size_t n, size_t k, \
+        size_t c_stride, size_t ab_stride) \
+    { \
+        for (size_t i = 0; i < m; i++) { \
+            const A_TYPE *a = (const A_TYPE *)(ms1 + i * ab_stride); \
+            uint8_t *out = md + i * c_stride; \
+            for (size_t j = 0; j < n; j++) { \
+                const B_TYPE *b = (const B_TYPE *)(ms2 + j * ab_stride); \
+                __m256i vsum = _mm256_setzero_si256(); \
+                size_t kk = 0; \
+                for (; kk + 16 <= k; kk += 16) { \
+                    __m128i va, vb; \
+                    memcpy(&va, a + kk, sizeof(va)); \
+                    memcpy(&vb, b + kk, sizeof(vb)); \
+                    vsum = _mm256_add_epi32(vsum, \
+                        _mm256_madd_epi16(CVT_A(va), CVT_B(vb))); \
+                } \
+                { \
+                    __m128i sum = _mm_add_epi32( \
+                        _mm256_castsi256_si128(vsum), \
+                        _mm256_extracti128_si256(vsum, 1)); \
+                    uint32_t acc = ldl_le_p(out + j * sizeof(uint32_t)); \
+                    sum = _mm_hadd_epi32(sum, sum); \
+                    sum = _mm_hadd_epi32(sum, sum); \
+                    acc += (uint32_t)_mm_cvtsi128_si32(sum); \
+                    for (; kk < k; kk++) { \
+                        acc += (uint32_t)((int32_t)a[kk] * (int32_t)b[kk]); \
+                    } \
+                    stl_le_p(out + j * sizeof(uint32_t), acc); \
+                } \
+            } \
+        } \
+    }
+
+MMEXT_I8_MACC_AVX2(mmext_macc_i8_i8_avx2, int8_t, int8_t,
+                  _mm256_cvtepi8_epi16, _mm256_cvtepi8_epi16)
+MMEXT_I8_MACC_AVX2(mmext_macc_i8_u8_avx2, int8_t, uint8_t,
+                  _mm256_cvtepi8_epi16, _mm256_cvtepu8_epi16)
+MMEXT_I8_MACC_AVX2(mmext_macc_u8_i8_avx2, uint8_t, int8_t,
+                  _mm256_cvtepu8_epi16, _mm256_cvtepi8_epi16)
+MMEXT_I8_MACC_AVX2(mmext_macc_u8_u8_avx2, uint8_t, uint8_t,
+                  _mm256_cvtepu8_epi16, _mm256_cvtepu8_epi16)
+#undef MMEXT_I8_MACC_AVX2
+#endif /* CONFIG_AVX2_OPT && x86 */
+
+void __attribute__((noinline))
+mmext_mmacc_i8_fast(void *md, const void *ms1, const void *ms2,
+                    uint32_t type_a, uint32_t type_b, CPURISCVState *env)
+{
+    uint8_t *out = (uint8_t *)md;
+    const uint8_t *a = (const uint8_t *)ms1;
+    const uint8_t *b = (const uint8_t *)ms2;
+    const size_t m = env->mtilem;
+    const size_t n = env->mtilen;
+    const size_t k = env->mtilek;
+    const size_t c_stride = (size_t)get_mrows(env) * sizeof(uint32_t);
+    const size_t ab_stride = get_rlenb(env);
+
+#if defined(CONFIG_AVX2_OPT) && (defined(__x86_64__) || defined(__i386__))
+    const bool use_avx2 = k >= 16 && (cpuinfo_init() & CPUINFO_AVX2);
+#define MMEXT_I8_MACC_DISPATCH(AVX2, C) \
+    do { \
+        if (use_avx2) { \
+            AVX2(out, a, b, m, n, k, c_stride, ab_stride); \
+        } else { \
+            C(out, a, b, m, n, k, c_stride, ab_stride); \
+        } \
+    } while (0)
+#else
+#define MMEXT_I8_MACC_DISPATCH(AVX2, C) \
+    C(out, a, b, m, n, k, c_stride, ab_stride)
+#endif
+
+    switch ((type_a - MCFG_TC_INT8) * 2 +
+            (type_b - MCFG_TC_INT8)) {
+    case 0:
+        MMEXT_I8_MACC_DISPATCH(mmext_macc_i8_i8_avx2, mmext_macc_i8_i8_c);
+        break;
+    case 1:
+        MMEXT_I8_MACC_DISPATCH(mmext_macc_i8_u8_avx2, mmext_macc_i8_u8_c);
+        break;
+    case 2:
+        MMEXT_I8_MACC_DISPATCH(mmext_macc_u8_i8_avx2, mmext_macc_u8_i8_c);
+        break;
+    case 3:
+        MMEXT_I8_MACC_DISPATCH(mmext_macc_u8_u8_avx2, mmext_macc_u8_u8_c);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+#undef MMEXT_I8_MACC_DISPATCH
+}

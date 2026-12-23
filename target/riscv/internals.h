@@ -21,6 +21,26 @@
 
 #include "hw/registerfields.h"
 
+/* Matrix mcfg type codes (shared with the 8-bit mmacc fast path). */
+typedef enum McfgTypeCode {
+    MCFG_TC_INT4      = 0x0,
+    MCFG_TC_UINT4     = 0x1,
+    MCFG_TC_INT8      = 0x2,
+    MCFG_TC_UINT8     = 0x3,
+    MCFG_TC_INT32     = 0x4,
+    MCFG_TC_NVFP4     = 0x5,
+    MCFG_TC_MXFP4     = 0x6,
+    MCFG_TC_FP8E5M2   = 0x7,
+    MCFG_TC_FP8E4M3   = 0x8,
+    MCFG_TC_FP16      = 0x9,
+    MCFG_TC_BF16      = 0xa,
+    MCFG_TC_TF32      = 0xb,
+    MCFG_TC_FP32      = 0xc,
+    MCFG_TC_FP2PACK4  = 0xd,
+    MCFG_TC_FP2PACK5  = 0xe,
+    MCFG_TC_RESERVED  = 0xf,
+} McfgTypeCode;
+
 /*
  * The current MMU Modes are:
  *  - U                 0b000
@@ -163,5 +183,10 @@ uint8_t get_round(int rm, uint64_t v, uint8_t shift);
 
 /* Our implementation of CPUClass::has_work */
 bool riscv_cpu_has_work(CPUState *cs);
+
+/* Out-of-line non-saturating INT8/UINT8 -> INT32 mmacc kernels. */
+void mmext_mmacc_i8_fast(void *md, const void *ms1, const void *ms2,
+                         uint32_t type_a, uint32_t type_b,
+                         CPURISCVState *env);
 
 #endif
