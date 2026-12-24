@@ -189,4 +189,9 @@ void mmext_mmacc_i8_fast(void *md, const void *ms1, const void *ms2,
                          uint32_t type_a, uint32_t type_b,
                          CPURISCVState *env);
 
+/* Out-of-line non-saturating INT4/UINT4 -> INT32 mmacc kernels. */
+void mmext_mmacc_i4_fast(void *md, const void *ms1, const void *ms2,
+                         uint32_t type_a, uint32_t type_b,
+                         CPURISCVState *env);
+
 #endif

@@ -62,6 +62,16 @@ static void _qemu_mtrace_acc32(const char *tag, void *md,
 #endif /* MMAT_TRACE */
 
 /* Matrix Config helpers */
+void helper_msettilek(CPURISCVState *env, target_ulong s1)
+{
+    env->mtilek = s1;
+}
+
+void helper_msettilem(CPURISCVState *env, target_ulong s1)
+{
+    env->mtilem = s1;
+}
+
 void helper_msettilen(CPURISCVState *env, target_ulong s1)
 {
     env->mtilen = s1;
@@ -1925,34 +1935,8 @@ static bool mmext_arith_config_ok(CPURISCVState *env,
            mmext_arith_shape_ok(env, MAT_C, mmext_arith_bits(type_c));
 }
 
-/*
- * Keep these definitions in source order with a 128-byte aligned object
- * section so mmext_arith_get retains the baseline alignment; its cache-line
- * placement matters to the generic int4 path.  The attributes do not change
- * generated instruction sequences, only their placement.
- */
-#if defined(__GNUC__) && !defined(__clang__)
-#define MMEXT_NO_REORDER __attribute__((no_reorder))
-#define MMEXT_NO_REORDER_ALIGNED __attribute__((no_reorder, aligned(128)))
-#else
-#define MMEXT_NO_REORDER
-#define MMEXT_NO_REORDER_ALIGNED
-#endif
-
-void MMEXT_NO_REORDER_ALIGNED
-helper_msettilek(CPURISCVState *env, target_ulong s1)
-{
-    env->mtilek = s1;
-}
-
-void MMEXT_NO_REORDER
-helper_msettilem(CPURISCVState *env, target_ulong s1)
-{
-    env->mtilem = s1;
-}
-
-static uint32_t MMEXT_NO_REORDER
-mmext_arith_get(const uint8_t *row, unsigned column, unsigned bits)
+static uint32_t mmext_arith_get(const uint8_t *row, unsigned column,
+                                unsigned bits)
 {
     switch (bits) {
     case 4:
@@ -2047,11 +2031,18 @@ static void mmext_arith_integer_macc(void *md, void *ms1, void *ms2,
                                      uint32_t type_a, uint32_t type_b,
                                      CPURISCVState *env)
 {
-    if (!env->xmsaten &&
-        type_a >= MCFG_TC_INT8 && type_a <= MCFG_TC_UINT8 &&
-        type_b >= MCFG_TC_INT8 && type_b <= MCFG_TC_UINT8) {
-        mmext_mmacc_i8_fast(md, ms1, ms2, type_a, type_b, env);
-        return;
+    if (!env->xmsaten) {
+        if (type_a >= MCFG_TC_INT8 && type_a <= MCFG_TC_UINT8 &&
+            type_b >= MCFG_TC_INT8 && type_b <= MCFG_TC_UINT8) {
+            mmext_mmacc_i8_fast(md, ms1, ms2, type_a, type_b, env);
+            return;
+        }
+        if (type_a <= MCFG_TC_UINT4 && type_b <= MCFG_TC_UINT4 &&
+            ((uint64_t)env->mtilem + (uint64_t)env->mtilen) *
+                (uint64_t)env->mtilek <= 256 * 1024) {
+            mmext_mmacc_i4_fast(md, ms1, ms2, type_a, type_b, env);
+            return;
+        }
     }
 
     for (unsigned i = 0; i < env->mtilem; i++) {

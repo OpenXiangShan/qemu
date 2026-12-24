@@ -145,3 +145,61 @@ mmext_mmacc_i8_fast(void *md, const void *ms1, const void *ms2,
     }
 #undef MMEXT_I8_MACC_DISPATCH
 }
+
+/*
+ * Packed INT4/UINT4 fast path: pre-unpack all active A/B rows
+ * into signed bytes (INT4 is -8..7, UINT4 is 0..15, both exact in int8_t),
+ * then reuse the typed signed 8-bit kernels above with the unpacked row
+ * stride.  The caller bounds the temporary work area; the unpack is
+ * bounded by the current tile shape and lives only for the duration of the
+ * call (no CPU state, no global mutable buffer, no large stack).
+ */
+static void mmext_i4_unpack(const uint8_t *src, int8_t *dst,
+                            size_t rows, size_t cols, size_t ab_stride,
+                            bool is_signed)
+{
+    for (size_t i = 0; i < rows; i++) {
+        const uint8_t *row = src + i * ab_stride;
+        int8_t *out = dst + i * cols;
+
+        for (size_t kk = 0; kk < cols; kk++) {
+            unsigned v = (row[kk >> 1] >> ((kk & 1) * 4)) & 0xf;
+
+            out[kk] = is_signed ? (int8_t)((v ^ 8) - 8) : (int8_t)v;
+        }
+    }
+}
+
+void __attribute__((noinline))
+mmext_mmacc_i4_fast(void *md, const void *ms1, const void *ms2,
+                    uint32_t type_a, uint32_t type_b, CPURISCVState *env)
+{
+    const size_t m = env->mtilem;
+    const size_t n = env->mtilen;
+    const size_t k = env->mtilek;
+    const size_t c_stride = (size_t)get_mrows(env) * sizeof(uint32_t);
+    const size_t ab_stride = get_rlenb(env);
+    const size_t acount = m * k;
+    const size_t bcount = n * k;
+    int8_t *ua = g_malloc(acount ? acount : 1);
+    int8_t *ub = g_malloc(bcount ? bcount : 1);
+
+    mmext_i4_unpack((const uint8_t *)ms1, ua, m, k, ab_stride,
+                    type_a == MCFG_TC_INT4);
+    mmext_i4_unpack((const uint8_t *)ms2, ub, n, k, ab_stride,
+                    type_b == MCFG_TC_INT4);
+
+#if defined(CONFIG_AVX2_OPT) && (defined(__x86_64__) || defined(__i386__))
+    if (k >= 16 && (cpuinfo_init() & CPUINFO_AVX2)) {
+        mmext_macc_i8_i8_avx2((uint8_t *)md, (const uint8_t *)ua,
+                              (const uint8_t *)ub, m, n, k, c_stride, k);
+    } else
+#endif
+    {
+        mmext_macc_i8_i8_c((uint8_t *)md, (const uint8_t *)ua,
+                           (const uint8_t *)ub, m, n, k, c_stride, k);
+    }
+
+    g_free(ua);
+    g_free(ub);
+}
