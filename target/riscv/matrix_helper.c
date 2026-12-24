@@ -2117,6 +2117,12 @@ static void mmext_arith_floating_macc(void *md, void *ms1, void *ms2,
     set_float_exception_flags(0, &status);
     set_float_rounding_mode(rounding[env->xmfrm], &status);
 
+    if (mmext_mmacc_fp_fast(md, ms1, ms2, type_a, type_c, env, &status)) {
+        env->xmfflags |= riscv_cpu_get_fflags_from_softfloat(
+            get_float_exception_flags(&status));
+        return;
+    }
+
     for (unsigned i = 0; i < env->mtilem; i++) {
         uint8_t *out = (uint8_t *)md + i * get_mrows(env) * sizeof(uint32_t);
         const uint8_t *left = (uint8_t *)ms1 + i * get_rlenb(env);

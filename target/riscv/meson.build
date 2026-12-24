@@ -24,6 +24,7 @@ riscv_ss.add(files(
   'zce_helper.c',
   'matrix_helper.c',
   'matrix_helper_i8.c',
+  'matrix_helper_fp.c',
   'vcrypto_helper.c',
 ))
 

@@ -20,6 +20,7 @@
 #define RISCV_CPU_INTERNALS_H
 
 #include "hw/registerfields.h"
+#include "fpu/softfloat-types.h"
 
 /* Matrix mcfg type codes (shared with the 8-bit mmacc fast path). */
 typedef enum McfgTypeCode {
@@ -193,5 +194,10 @@ void mmext_mmacc_i8_fast(void *md, const void *ms1, const void *ms2,
 void mmext_mmacc_i4_fast(void *md, const void *ms1, const void *ms2,
                          uint32_t type_a, uint32_t type_b,
                          CPURISCVState *env);
+
+/* O4-A strict floating-point mmacc fast path (returns false to fall back). */
+bool mmext_mmacc_fp_fast(void *md, const void *ms1, const void *ms2,
+                         uint32_t type_a, uint32_t type_c,
+                         CPURISCVState *env, float_status *status);
 
 #endif
