@@ -392,6 +392,79 @@ static void mmext_packed_tile(CPURISCVState *env, uint8_t *reg,
                               unsigned rows, unsigned cols, unsigned pitch,
                               bool transpose, bool store, uintptr_t ra)
 {
+#ifndef MMEXT_MEM_DISABLE_FAST
+    /*
+     * Packed nibble fast path.  The outer loop is still memory row i,
+     * inner loop is the memory column pair j/j+1; every guest access is the
+     * same single cpu_ldub_data_ra / cpu_stb_data_ra at the same address and
+     * in the same order as the generic path.  For non-transposed rows the
+     * complete even pair is the register byte; an odd tail preserves the
+     * target high nibble exactly like the generic path.  No wider access is
+     * used.  Fallback (MMEXT_MEM_DISABLE_FAST) keeps the original code.
+     */
+    if (!store) {
+        for (unsigned i = 0; i < rows; i++) {
+            target_ulong addr = base + (target_ulong)i * stride;
+            if (!transpose) {
+                uint8_t *row = reg + (size_t)i * pitch;
+                for (unsigned j = 0; j + 1 < cols; j += 2) {
+                    row[j >> 1] = cpu_ldub_data_ra(env, addr + (j >> 1), ra);
+                }
+                if (cols & 1) {
+                    unsigned j = cols - 1;
+                    uint8_t pair = cpu_ldub_data_ra(env, addr + (j >> 1), ra);
+                    row[j >> 1] = (row[j >> 1] & 0xf0) | (pair & 0x0f);
+                }
+            } else {
+                for (unsigned j = 0; j + 1 < cols; j += 2) {
+                    uint8_t pair = cpu_ldub_data_ra(env, addr + (j >> 1), ra);
+                    mmext_packed_set(reg + (size_t)j * pitch, i, pair);
+                    mmext_packed_set(reg + (size_t)(j + 1) * pitch, i,
+                                     pair >> 4);
+                }
+                if (cols & 1) {
+                    unsigned j = cols - 1;
+                    uint8_t pair = cpu_ldub_data_ra(env, addr + (j >> 1), ra);
+                    mmext_packed_set(reg + (size_t)j * pitch, i, pair);
+                }
+            }
+        }
+        return;
+    }
+
+    for (unsigned i = 0; i < rows; i++) {
+        target_ulong addr = base + (target_ulong)i * stride;
+        if (!transpose) {
+            uint8_t *row = reg + (size_t)i * pitch;
+            for (unsigned j = 0; j + 1 < cols; j += 2) {
+                cpu_stb_data_ra(env, addr + (j >> 1), row[j >> 1], ra);
+            }
+            if (cols & 1) {
+                unsigned j = cols - 1;
+                uint8_t pair = (row[j >> 1] & 0x0f) |
+                               (cpu_ldub_data_ra(env, addr + (j >> 1), ra) &
+                                0xf0);
+                cpu_stb_data_ra(env, addr + (j >> 1), pair, ra);
+            }
+        } else {
+            for (unsigned j = 0; j + 1 < cols; j += 2) {
+                uint8_t pair = mmext_packed_get(reg + (size_t)j * pitch, i) |
+                               (mmext_packed_get(reg + (size_t)(j + 1) * pitch,
+                                                 i) << 4);
+                cpu_stb_data_ra(env, addr + (j >> 1), pair, ra);
+            }
+            if (cols & 1) {
+                unsigned j = cols - 1;
+                uint8_t pair = mmext_packed_get(reg + (size_t)j * pitch, i) |
+                               (cpu_ldub_data_ra(env, addr + (j >> 1), ra) &
+                                0xf0);
+                cpu_stb_data_ra(env, addr + (j >> 1), pair, ra);
+            }
+        }
+    }
+    return;
+#endif /* !MMEXT_MEM_DISABLE_FAST */
+
     for (unsigned i = 0; i < rows; i++) {
         for (unsigned j = 0; j < cols; j += 2) {
             unsigned c = transpose ? i : j;
@@ -420,6 +493,86 @@ static void mmext_packed_tile(CPURISCVState *env, uint8_t *reg,
     }
 }
 
+
+#ifndef MMEXT_MEM_DISABLE_FAST
+/*
+ * Typed row kernels.  They perform exactly the same per-element
+ * cpu_ld*_data_ra / cpu_st*_data_ra accesses, in the same order and with the
+ * same address expressions as the generic O4 loop; only the register-tile
+ * access (element size/stride dispatch) is specialized.  Inactive cells are
+ * cleared element-wise after the active loads of each row, in the same row
+ * order as the O4 loop, so fault partial-register state is unchanged.
+ */
+#define MMEXT_TYPED_LD(NAME, TYPE, LD, ESZ)                               \
+static void NAME(void *md, target_ulong rs1, target_ulong stride,         \
+                 CPURISCVState *env, uintptr_t ra, uint32_t rows_lim,     \
+                 uint32_t cols_lim, uint32_t rows_phys,                   \
+                 uint32_t row_bytes, bool transposed)                     \
+{                                                                         \
+    uint32_t i, j;                                                        \
+    for (i = 0; i < rows_lim; i++) {                                      \
+        TYPE *row = (TYPE *)((uint8_t *)md + (size_t)i * row_bytes);      \
+        if (!transposed) {                                                \
+            target_ulong base = rs1 + (target_ulong)i * stride;           \
+            for (j = 0; j < cols_lim; j++) {                              \
+                row[j] = (TYPE)LD(env, base + ((target_ulong)j << ESZ),   \
+                                  ra);                                    \
+            }                                                             \
+        } else {                                                          \
+            for (j = 0; j < cols_lim; j++) {                              \
+                row[j] = (TYPE)LD(env,                                    \
+                                  rs1 + (target_ulong)j * stride +        \
+                                  ((target_ulong)i << ESZ), ra);          \
+            }                                                             \
+        }                                                                 \
+        for (j = cols_lim; j < (row_bytes >> ESZ); j++) {                 \
+            row[j] = 0;                                                   \
+        }                                                                 \
+    }                                                                     \
+    for (i = rows_lim; i < rows_phys; i++) {                              \
+        TYPE *row = (TYPE *)((uint8_t *)md + (size_t)i * row_bytes);      \
+        for (j = 0; j < (row_bytes >> ESZ); j++) {                        \
+            row[j] = 0;                                                   \
+        }                                                                 \
+    }                                                                     \
+}
+
+MMEXT_TYPED_LD(mmext_ld_rows_b, int8_t,   ld_b, 0)
+MMEXT_TYPED_LD(mmext_ld_rows_h, int16_t,  ld_h, 1)
+MMEXT_TYPED_LD(mmext_ld_rows_w, int32_t,  ld_w, 2)
+MMEXT_TYPED_LD(mmext_ld_rows_d, int64_t,  ld_d, 3)
+
+#define MMEXT_TYPED_ST(NAME, TYPE, ST, ESZ)                               \
+static void NAME(void *ms3, target_ulong rs1, target_ulong stride,        \
+                 CPURISCVState *env, uintptr_t ra, uint32_t rows_lim,     \
+                 uint32_t cols_lim, uint32_t row_bytes,                   \
+                 bool transposed)                                         \
+{                                                                         \
+    uint32_t i, j;                                                        \
+    for (i = 0; i < rows_lim; i++) {                                      \
+        TYPE *row = (TYPE *)((uint8_t *)ms3 + (size_t)i * row_bytes);     \
+        if (!transposed) {                                                \
+            target_ulong base = rs1 + (target_ulong)i * stride;           \
+            for (j = 0; j < cols_lim; j++) {                              \
+                ST(env, base + ((target_ulong)j << ESZ),                  \
+                   (uint64_t)(int64_t)row[j], ra);                        \
+            }                                                             \
+        } else {                                                          \
+            for (j = 0; j < cols_lim; j++) {                              \
+                ST(env, rs1 + (target_ulong)j * stride +                  \
+                   ((target_ulong)i << ESZ),                              \
+                   (uint64_t)(int64_t)row[j], ra);                        \
+            }                                                             \
+        }                                                                 \
+    }                                                                     \
+}
+
+MMEXT_TYPED_ST(mmext_st_rows_b, int8_t,   st_b, 0)
+MMEXT_TYPED_ST(mmext_st_rows_h, int16_t,  st_h, 1)
+MMEXT_TYPED_ST(mmext_st_rows_w, int32_t,  st_w, 2)
+MMEXT_TYPED_ST(mmext_st_rows_d, int64_t,  st_d, 3)
+#endif /* !MMEXT_MEM_DISABLE_FAST */
+
 static void mmext_mload_tile(void *md, target_ulong rs1, target_ulong stride,
                              mmext_ld_fn *ld_elem, CPURISCVState *env,
                              uint8_t esz, uintptr_t ra,
@@ -429,18 +582,12 @@ static void mmext_mload_tile(void *md, target_ulong rs1, target_ulong stride,
     uint32_t i, j;
     uint32_t rows_lim, cols_lim, row_bytes;
     uint32_t rows_phys = get_mrows(env);
-    uint32_t cols_phys;
     bool packed_nibbles = esz == UINT8_MAX;
-    target_ulong addr;
 
     if (!mmext_tile_dims(env, kind, esz, table1,
                          &rows_lim, &cols_lim, &row_bytes)) {
         riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, ra);
     }
-    cols_phys = packed_nibbles ?
-        (kind == MAT_C ? get_mrows(env) : row_bytes * 2) :
-        row_bytes >> esz;
-
     /*
      * Probe pages conservatively for the actually-touched memory region.
      * Note: when transposed, memory is accessed by "cols" as rows.
@@ -470,24 +617,52 @@ static void mmext_mload_tile(void *md, target_ulong rs1, target_ulong stride,
         return;
     }
 
-    /* Fill the full physical register; out-of-tile region is zeroed. */
-    for (i = 0; i < rows_phys; i++) {
-        for (j = 0; j < cols_phys; j++) {
-            if (i < rows_lim && j < cols_lim) {
-                if (!transposed) {
-                    addr = rs1 + (target_ulong)i * stride +
-                           ((target_ulong)j << esz);
+#ifdef MMEXT_MEM_DISABLE_FAST
+    {
+        uint32_t i, j;
+        uint32_t cols_phys = row_bytes >> esz;
+        target_ulong addr;
+
+        /* Original O4 per-element loop (forced fallback must be O4-exact). */
+        for (i = 0; i < rows_phys; i++) {
+            for (j = 0; j < cols_phys; j++) {
+                if (i < rows_lim && j < cols_lim) {
+                    if (!transposed) {
+                        addr = rs1 + (target_ulong)i * stride +
+                               ((target_ulong)j << esz);
+                    } else {
+                        addr = rs1 + (target_ulong)j * stride +
+                               ((target_ulong)i << esz);
+                    }
+                    mmext_reg_set_elem(md, i, j, env, esz, kind,
+                                       ld_elem(env, addr, ra));
                 } else {
-                    addr = rs1 + (target_ulong)j * stride +
-                           ((target_ulong)i << esz);
+                    mmext_reg_set_elem(md, i, j, env, esz, kind, 0);
                 }
-                mmext_reg_set_elem(md, i, j, env, esz, kind,
-                                   ld_elem(env, addr, ra));
-            } else {
-                mmext_reg_set_elem(md, i, j, env, esz, kind, 0);
             }
         }
     }
+#else
+    (void)ld_elem;
+    switch (esz) {
+    case 0:
+        mmext_ld_rows_b(md, rs1, stride, env, ra, rows_lim, cols_lim,
+                        rows_phys, row_bytes, transposed);
+        break;
+    case 1:
+        mmext_ld_rows_h(md, rs1, stride, env, ra, rows_lim, cols_lim,
+                        rows_phys, row_bytes, transposed);
+        break;
+    case 2:
+        mmext_ld_rows_w(md, rs1, stride, env, ra, rows_lim, cols_lim,
+                        rows_phys, row_bytes, transposed);
+        break;
+    default:
+        mmext_ld_rows_d(md, rs1, stride, env, ra, rows_lim, cols_lim,
+                        rows_phys, row_bytes, transposed);
+        break;
+    }
+#endif
 #if MMAT_TRACE
     /* Only trace the int8-source loads and int32-acc load that we care about */
     if (esz == 0 && kind == MAT_A)
@@ -508,7 +683,6 @@ static void mmext_mstore_tile(void *ms3, target_ulong rs1, target_ulong stride,
     uint32_t i, j;
     uint32_t rows_lim, cols_lim, row_bytes;
     bool packed_nibbles = esz == UINT8_MAX;
-    target_ulong addr;
 
     if (!mmext_tile_dims(env, kind, esz, table1,
                          &rows_lim, &cols_lim, &row_bytes)) {
@@ -537,18 +711,48 @@ static void mmext_mstore_tile(void *ms3, target_ulong rs1, target_ulong stride,
         return;
     }
 
-    for (i = 0; i < rows_lim; i++) {
-        for (j = 0; j < cols_lim; j++) {
-            if (!transposed) {
-                addr = rs1 + (target_ulong)i * stride + ((target_ulong)j << esz);
-            } else {
-                addr = rs1 + (target_ulong)j * stride + ((target_ulong)i << esz);
+#ifdef MMEXT_MEM_DISABLE_FAST
+    {
+        uint32_t i, j;
+        target_ulong addr;
+
+        for (i = 0; i < rows_lim; i++) {
+            for (j = 0; j < cols_lim; j++) {
+                if (!transposed) {
+                    addr = rs1 + (target_ulong)i * stride +
+                           ((target_ulong)j << esz);
+                } else {
+                    addr = rs1 + (target_ulong)j * stride +
+                           ((target_ulong)i << esz);
+                }
+                st_elem(env, addr,
+                        (uint64_t)mmext_reg_get_elem(ms3, i, j, env, esz,
+                                                     kind),
+                        ra);
             }
-            st_elem(env, addr,
-                    (uint64_t)mmext_reg_get_elem(ms3, i, j, env, esz, kind),
-                    ra);
         }
     }
+#else
+    (void)st_elem;
+    switch (esz) {
+    case 0:
+        mmext_st_rows_b(ms3, rs1, stride, env, ra, rows_lim, cols_lim,
+                        row_bytes, transposed);
+        break;
+    case 1:
+        mmext_st_rows_h(ms3, rs1, stride, env, ra, rows_lim, cols_lim,
+                        row_bytes, transposed);
+        break;
+    case 2:
+        mmext_st_rows_w(ms3, rs1, stride, env, ra, rows_lim, cols_lim,
+                        row_bytes, transposed);
+        break;
+    default:
+        mmext_st_rows_d(ms3, rs1, stride, env, ra, rows_lim, cols_lim,
+                        row_bytes, transposed);
+        break;
+    }
+#endif
 }
 
 #define GEN_MMEXT_LD_HELPER(insn, ld_elem, ESZ, kind, T)                  \
@@ -817,22 +1021,48 @@ static void mmext_mload_whole(void *md, target_ulong rs1,
                              CPURISCVState *env, uint32_t row_bytes,
                              uint8_t esz, uintptr_t ra)
 {
-    uint32_t i, j;
     uint32_t rows = get_mrows(env);
     uint32_t cols = row_bytes >> esz;
-    target_ulong addr;
 
-    for (i = 0; i < rows; i++) {
+    for (uint32_t i = 0; i < rows; i++) {
         probe_pages(env, rs1 + (target_ulong)i * row_bytes,
                     row_bytes, ra, MMU_DATA_LOAD);
     }
 
-    for (i = 0; i < rows; i++) {
-        for (j = 0; j < cols; j++) {
-            addr = rs1 + (target_ulong)i * row_bytes + ((target_ulong)j << esz);
-            set_elem(md, i, j, env, ld_elem(env, addr, ra));
+#ifdef MMEXT_MEM_DISABLE_FAST
+    {
+        uint32_t i, j;
+        target_ulong addr;
+        for (i = 0; i < rows; i++) {
+            for (j = 0; j < cols; j++) {
+                addr = rs1 + (target_ulong)i * row_bytes +
+                       ((target_ulong)j << esz);
+                set_elem(md, i, j, env, ld_elem(env, addr, ra));
+            }
         }
     }
+#else
+    (void)ld_elem;
+    (void)set_elem;
+    switch (esz) {
+    case 0:
+        mmext_ld_rows_b(md, rs1, row_bytes, env, ra, rows, cols, rows,
+                        row_bytes, false);
+        break;
+    case 1:
+        mmext_ld_rows_h(md, rs1, row_bytes, env, ra, rows, cols, rows,
+                        row_bytes, false);
+        break;
+    case 2:
+        mmext_ld_rows_w(md, rs1, row_bytes, env, ra, rows, cols, rows,
+                        row_bytes, false);
+        break;
+    default:
+        mmext_ld_rows_d(md, rs1, row_bytes, env, ra, rows, cols, rows,
+                        row_bytes, false);
+        break;
+    }
+#endif
 }
 
 static void mmext_mstore_whole(void *ms3, target_ulong rs1,
@@ -840,22 +1070,48 @@ static void mmext_mstore_whole(void *ms3, target_ulong rs1,
                               CPURISCVState *env, uint32_t row_bytes,
                               uint8_t esz, uintptr_t ra)
 {
-    uint32_t i, j;
     uint32_t rows = get_mrows(env);
     uint32_t cols = row_bytes >> esz;
-    target_ulong addr;
 
-    for (i = 0; i < rows; i++) {
+    for (uint32_t i = 0; i < rows; i++) {
         probe_pages(env, rs1 + (target_ulong)i * row_bytes,
                     row_bytes, ra, MMU_DATA_STORE);
     }
 
-    for (i = 0; i < rows; i++) {
-        for (j = 0; j < cols; j++) {
-            addr = rs1 + (target_ulong)i * row_bytes + ((target_ulong)j << esz);
-            st_elem(env, addr, (uint64_t)get_elem(ms3, i, j, env), ra);
+#ifdef MMEXT_MEM_DISABLE_FAST
+    {
+        uint32_t i, j;
+        target_ulong addr;
+        for (i = 0; i < rows; i++) {
+            for (j = 0; j < cols; j++) {
+                addr = rs1 + (target_ulong)i * row_bytes +
+                       ((target_ulong)j << esz);
+                st_elem(env, addr, (uint64_t)get_elem(ms3, i, j, env), ra);
+            }
         }
     }
+#else
+    (void)st_elem;
+    (void)get_elem;
+    switch (esz) {
+    case 0:
+        mmext_st_rows_b(ms3, rs1, row_bytes, env, ra, rows, cols,
+                        row_bytes, false);
+        break;
+    case 1:
+        mmext_st_rows_h(ms3, rs1, row_bytes, env, ra, rows, cols,
+                        row_bytes, false);
+        break;
+    case 2:
+        mmext_st_rows_w(ms3, rs1, row_bytes, env, ra, rows, cols,
+                        row_bytes, false);
+        break;
+    default:
+        mmext_st_rows_d(ms3, rs1, row_bytes, env, ra, rows, cols,
+                        row_bytes, false);
+        break;
+    }
+#endif
 }
 
 #define GEN_MMEXT_LD_WHOLE(insn, ld_elem, set_elem, ESZ, ROW_BYTES)        \
@@ -1935,7 +2191,7 @@ static bool mmext_arith_config_ok(CPURISCVState *env,
            mmext_arith_shape_ok(env, MAT_C, mmext_arith_bits(type_c));
 }
 
-static uint32_t mmext_arith_get(const uint8_t *row, unsigned column,
+static inline uint32_t QEMU_ALWAYS_INLINE mmext_arith_get(const uint8_t *row, unsigned column,
                                 unsigned bits)
 {
     switch (bits) {

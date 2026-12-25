@@ -59,7 +59,48 @@ MMEXT_I8_MACC_C(mmext_macc_u8_u8_c, uint8_t, uint8_t)
         for (size_t i = 0; i < m; i++) { \
             const A_TYPE *a = (const A_TYPE *)(ms1 + i * ab_stride); \
             uint8_t *out = md + i * c_stride; \
-            for (size_t j = 0; j < n; j++) { \
+            size_t j = 0; \
+            for (; j + 1 < n; j += 2) { \
+                const B_TYPE *b0 = (const B_TYPE *)(ms2 + j * ab_stride); \
+                const B_TYPE *b1 = (const B_TYPE *)(ms2 + (j + 1) * ab_stride); \
+                __m256i vsum0 = _mm256_setzero_si256(); \
+                __m256i vsum1 = _mm256_setzero_si256(); \
+                size_t kk = 0; \
+                for (; kk + 16 <= k; kk += 16) { \
+                    __m128i va, vb0, vb1; \
+                    memcpy(&va, a + kk, sizeof(va)); \
+                    memcpy(&vb0, b0 + kk, sizeof(vb0)); \
+                    memcpy(&vb1, b1 + kk, sizeof(vb1)); \
+                    __m256i wa = CVT_A(va); \
+                    vsum0 = _mm256_add_epi32(vsum0, \
+                        _mm256_madd_epi16(wa, CVT_B(vb0))); \
+                    vsum1 = _mm256_add_epi32(vsum1, \
+                        _mm256_madd_epi16(wa, CVT_B(vb1))); \
+                } \
+                { \
+                    __m128i sum0 = _mm_add_epi32( \
+                        _mm256_castsi256_si128(vsum0), \
+                        _mm256_extracti128_si256(vsum0, 1)); \
+                    __m128i sum1 = _mm_add_epi32( \
+                        _mm256_castsi256_si128(vsum1), \
+                        _mm256_extracti128_si256(vsum1, 1)); \
+                    uint32_t acc0 = ldl_le_p(out + j * sizeof(uint32_t)); \
+                    uint32_t acc1 = ldl_le_p(out + (j + 1) * sizeof(uint32_t)); \
+                    sum0 = _mm_hadd_epi32(sum0, sum0); \
+                    sum0 = _mm_hadd_epi32(sum0, sum0); \
+                    sum1 = _mm_hadd_epi32(sum1, sum1); \
+                    sum1 = _mm_hadd_epi32(sum1, sum1); \
+                    acc0 += (uint32_t)_mm_cvtsi128_si32(sum0); \
+                    acc1 += (uint32_t)_mm_cvtsi128_si32(sum1); \
+                    for (; kk < k; kk++) { \
+                        acc0 += (uint32_t)((int32_t)a[kk] * (int32_t)b0[kk]); \
+                        acc1 += (uint32_t)((int32_t)a[kk] * (int32_t)b1[kk]); \
+                    } \
+                    stl_le_p(out + j * sizeof(uint32_t), acc0); \
+                    stl_le_p(out + (j + 1) * sizeof(uint32_t), acc1); \
+                } \
+            } \
+            for (; j < n; j++) { \
                 const B_TYPE *b = (const B_TYPE *)(ms2 + j * ab_stride); \
                 __m256i vsum = _mm256_setzero_si256(); \
                 size_t kk = 0; \
