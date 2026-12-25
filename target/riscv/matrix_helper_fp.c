@@ -249,6 +249,17 @@ bool mmext_mmacc_fp_fast(void *md, const void *ms1, const void *ms2,
         return true;
     }
     if (idx == 0) {
+        /* O6: layout-only strict path (O6-A), plus guarded host AVX2+FMA
+         * path (O6-B) for the RNE FP32 subset only.  The original O4-A
+         * direct loop remains for non-RNE rounding modes. */
+#ifndef MMEXT_FP_DISABLE_FAST
+        if (status->float_rounding_mode == float_round_nearest_even &&
+            mmext_fp32_o6_fast(out, a, b, m, n, k, c_stride, ab_stride,
+                               status)) {
+            FP_DIAG_FAST(0);
+            return true;
+        }
+#endif
         mmext_fp32_direct_dot(out, a, b, m, n, k, c_stride, ab_stride, status);
         FP_DIAG_FAST(0);
         return true;

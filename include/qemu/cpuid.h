@@ -25,6 +25,9 @@
 #endif
 
 /* Leaf 1, %ecx */
+#ifndef bit_FMA
+#define bit_FMA         (1 << 12)
+#endif
 #ifndef bit_PCLMUL
 #define bit_PCLMUL      (1 << 1)
 #endif

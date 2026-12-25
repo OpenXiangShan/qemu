@@ -49,6 +49,9 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
             if ((bv & 6) == 6) {
                 info |= CPUINFO_AVX1;
                 info |= (b7 & bit_AVX2 ? CPUINFO_AVX2 : 0);
+                /* FMA3 is usable only with OS-enabled AVX state; do not
+                 * infer it from AVX2. */
+                info |= (c & bit_FMA ? CPUINFO_FMA : 0);
 
                 if ((bv & 0xe0) == 0xe0) {
                     info |= (b7 & bit_AVX512F ? CPUINFO_AVX512F : 0);

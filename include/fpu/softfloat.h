@@ -597,6 +597,10 @@ float32 float32_mul(float32, float32, float_status *status);
 float32 float32_div(float32, float32, float_status *status);
 float32 float32_rem(float32, float32, float_status *status);
 float32 float32_muladd(float32, float32, float32, int, float_status *status);
+/* O6: read-only report of SoftFloat's host-FMA reliability policy.  This
+ * mirrors the !QEMU_NO_HARDFLOAT && !force_soft_fma gate used by
+ * float32_muladd()/float64_muladd(); it does not alter those callers.  */
+bool float32_host_fma_is_usable(void);
 float32 float32_sqrt(float32, float_status *status);
 float32 float32_exp2(float32, float_status *status);
 float32 float32_log2(float32, float_status *status);

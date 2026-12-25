@@ -2255,6 +2255,14 @@ soft_f64_muladd(float64 a, float64 b, float64 c, int flags,
 
 static bool force_soft_fma;
 
+/* O6: minimal read-only view of the existing reliability gate.  The
+ * constructor may set force_soft_fma after testing host FMA; callers must
+ * not bypass it.  O6-B also guards its own host-FMA domain separately. */
+bool float32_host_fma_is_usable(void)
+{
+    return !QEMU_NO_HARDFLOAT && !force_soft_fma;
+}
+
 float32 QEMU_FLATTEN
 float32_muladd(float32 xa, float32 xb, float32 xc, int flags, float_status *s)
 {

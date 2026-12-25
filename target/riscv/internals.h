@@ -200,4 +200,12 @@ bool mmext_mmacc_fp_fast(void *md, const void *ms1, const void *ms2,
                          uint32_t type_a, uint32_t type_c,
                          CPURISCVState *env, float_status *status);
 
+/* O6 FP32 x FP32 -> FP32 RNE: layout-only strict path (O6-A) and guarded
+ * host AVX2+FMA path (O6-B, when compiled/enabled).  Returns true if the
+ * active C cells were updated (and status flags accumulated); false lets the
+ * caller run the original O4 path. */
+bool mmext_fp32_o6_fast(void *md, const void *ms1, const void *ms2,
+                        size_t m, size_t n, size_t k, size_t c_stride,
+                        size_t ab_stride, float_status *status);
+
 #endif
