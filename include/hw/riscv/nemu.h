@@ -78,6 +78,7 @@ typedef struct PathManager{
 typedef struct SimpointInfo{
     GList *cpt_instructions;
     GList *weights;
+    GArray *bbv_limits; /* optional uint64_t thresholds by SimPoint row */
 }SimpointInfo_t;
 
 typedef struct sync_info{
@@ -118,6 +119,7 @@ typedef struct{
     char *checkpoint;
     char *gcpt_restore;
     char *simpoint_path;
+    char *bbv_meta;
 
     GString *config_name;
     GString *base_dir;

@@ -24,6 +24,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "qemu/cutils.h"
 #include "qapi/error.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
@@ -209,6 +210,71 @@ static int load_gcpt_restore(MachineState *machine,
     return 1;
 }
 
+/*
+ * Preserve the SimPoint row number for sorting, weights and filenames.
+ * Only the trigger uses the (potentially much larger) instruction prefix.
+ */
+static void load_bbv_limits(NEMUState *s)
+{
+    const char *path = s->nemu_args.bbv_meta;
+    unsigned int cpus = MACHINE(s)->smp.max_cpus;
+    g_autoptr(GString) header = g_string_new("row\tinterval\tharts");
+    uint64_t previous[NEMU_CPUS_MAX] = { 0 };
+    char line[128 + 80 * NEMU_CPUS_MAX];
+    GArray *limits = g_array_new(false, false, sizeof(uint64_t));
+    FILE *fp = fopen(path, "r");
+
+    for (unsigned int h = 0; h < cpus; h++) {
+        g_string_append_printf(header, "\tstart%u\tend%u\tsum%u", h, h, h);
+    }
+    g_string_append(header, "\tactive\n");
+    if (!fp || !fgets(line, sizeof(line), fp) || strcmp(line, header->str)) {
+        error_report("Cannot read BBV metadata header from %s", path);
+        exit(1);
+    }
+    while (fgets(line, sizeof(line), fp)) {
+        const char *p = line;
+        uint64_t fields[3 + 3 * NEMU_CPUS_MAX];
+        uint64_t warm = s->nemu_args.warmup_interval;
+        uint64_t limit;
+
+        for (unsigned int i = 0; i < 3 + 3 * cpus; i++) {
+            if (!g_ascii_isdigit(*p) || qemu_strtou64(p, &p, 10, &fields[i]) ||
+                *p++ != '\t') {
+                goto invalid;
+            }
+        }
+        if (fields[0] != limits->len ||
+            fields[1] != s->nemu_args.cpt_interval || fields[2] != cpus ||
+            !fields[5] || strlen(p) != cpus + 1 || p[cpus] != '\n') {
+            goto invalid;
+        }
+        for (unsigned int h = 0; h < cpus; h++) {
+            uint64_t *v = &fields[3 + 3 * h];
+
+            if ((h >= MACHINE(s)->smp.cpus && v[1]) ||
+                (limits->len && previous[h] != v[0]) ||
+                v[1] < v[0] || v[1] - v[0] != v[2] ||
+                p[h] != (v[2] ? '1' : '0')) {
+                goto invalid;
+            }
+            previous[h] = v[1];
+        }
+        limit = fields[3] - MIN(fields[3], warm);
+        g_array_append_val(limits, limit);
+    }
+    if (ferror(fp) || !limits->len) {
+        goto invalid;
+    }
+    fclose(fp);
+    s->simpoint_info.bbv_limits = limits;
+    return;
+
+invalid:
+    error_report("Invalid BBV metadata in %s at row %u", path, limits->len);
+    exit(1);
+}
+
 static void init_limit_instructions(MachineState *machine)
 {
     NEMUState *s = NEMU_MACHINE(machine);
@@ -217,6 +283,9 @@ static void init_limit_instructions(MachineState *machine)
 
     if (s->nemu_args.checkpoint_mode == SimpointCheckpointing) {
         assert(s->nemu_args.cpt_interval);
+        if (s->nemu_args.bbv_meta) {
+            load_bbv_limits(s);
+        }
         info_report("Taking simpoint checkpionts with cpt interval %lu warmup "
                     "interval %lu",
                     s->nemu_args.cpt_interval,
@@ -238,10 +307,35 @@ static void init_limit_instructions(MachineState *machine)
         uint64_t simpoint_location, simpoint_id, weight_id;
         char weight[128];
 
-        while (fscanf(simpoints_file, "%lu %lu\n", &simpoint_location,
-                      &simpoint_id) != EOF &&
-               fscanf(weights_file, "%s %lu\n", weight, &weight_id) != EOF) {
-            assert(weight_id == simpoint_id);
+        while (true) {
+            int point_rc = fscanf(simpoints_file, "%lu %lu", &simpoint_location,
+                                  &simpoint_id);
+            int weight_rc = fscanf(weights_file, "%127s %lu", weight,
+                                   &weight_id);
+            GArray *limits = s->simpoint_info.bbv_limits;
+
+            if (point_rc == EOF && weight_rc == EOF &&
+                feof(simpoints_file) && feof(weights_file)) {
+                break;
+            }
+            if (point_rc != 2 || weight_rc != 2 || weight_id != simpoint_id ||
+                simpoint_location > INT_MAX) {
+                error_report("Invalid or unmatched SimPoint/weight entry");
+                exit(1);
+            }
+            if (limits) {
+                if (g_list_find(s->simpoint_info.cpt_instructions,
+                                GINT_TO_POINTER(simpoint_location))) {
+                    error_report("Duplicate SimPoint row %" PRIu64,
+                                 simpoint_location);
+                    exit(1);
+                }
+                if (simpoint_location >= limits->len) {
+                    error_report("No BBV metadata for SimPoint row %" PRIu64,
+                                 simpoint_location);
+                    exit(1);
+                }
+            }
             GString *weight_str = g_string_new(weight);
 
             s->simpoint_info.cpt_instructions =
@@ -254,6 +348,10 @@ static void init_limit_instructions(MachineState *machine)
                         simpoint_location, weight);
         }
 
+        if (s->simpoint_info.bbv_limits && !s->simpoint_info.cpt_instructions) {
+            error_report("Empty SimPoint list with BBV metadata");
+            exit(1);
+        }
         fclose(simpoints_file);
         fclose(weights_file);
 
@@ -650,7 +748,19 @@ static void nemu_machine_set_warmup_interval(Object *obj, const char *value,
                                              Error **errp)
 {
     NEMUState *ms = NEMU_MACHINE(obj);
-    ms->nemu_args.warmup_interval = atol(value);
+    if (!g_ascii_isdigit(*value) ||
+        qemu_strtou64(value, NULL, 10, &ms->nemu_args.warmup_interval)) {
+        error_setg(errp, "Invalid warmup-interval '%s'", value);
+    }
+}
+
+static void nemu_machine_set_bbv_meta(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NEMUState *s = NEMU_MACHINE(obj);
+
+    g_free(s->nemu_args.bbv_meta);
+    s->nemu_args.bbv_meta = g_strdup(value);
 }
 
 static void nemu_machine_set_simpoint_path(Object *obj, const char *value,
@@ -734,6 +844,8 @@ static void nemu_machine_class_init(ObjectClass *oc, const void *data)
                                   nemu_machine_set_cpt_interval);
     object_class_property_add_str(oc, "warmup-interval", NULL,
                                   nemu_machine_set_warmup_interval);
+    object_class_property_add_str(oc, "bbv-meta", NULL,
+                                  nemu_machine_set_bbv_meta);
     object_class_property_add_str(oc, "simpoint-path", NULL,
                                   nemu_machine_set_simpoint_path);
     object_class_property_add_str(oc, "workload", NULL,
