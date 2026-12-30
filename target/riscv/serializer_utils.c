@@ -162,6 +162,7 @@ __attribute_maybe_unused__ void serializeRegs(int cpu_index, char *buffer, singl
     CPUState *cs = qemu_get_cpu(cpu_index);
     RISCVCPU *cpu = RISCV_CPU(&cs->parent_obj);
     CPURISCVState *env = cpu_env(cs);
+    const size_t vector_bytes = 32 * (size_t)cpu->cfg.vlenb;
     uint64_t buffer_offset=0;
     assert(cpt_percpu_layout);
 
@@ -180,9 +181,12 @@ __attribute_maybe_unused__ void serializeRegs(int cpu_index, char *buffer, singl
     }
     info_report("Writting float registers to checkpoint memory");
 
-    // store vector regs
+    /* TCG packs the 32 vector registers at a stride of vlenb bytes. */
     buffer_offset = cpt_percpu_layout->vector_reg_cpt_addr;
-    memcpy(buffer + buffer_offset, env->vreg, 32 * cpu->cfg.vlenb);
+    assert(vector_bytes <= sizeof(env->vreg));
+    assert(buffer_offset + vector_bytes <= cpt_percpu_layout->vector_reg_done);
+    memcpy(buffer + buffer_offset, env->vreg, vector_bytes);
+    info_report("Saved 32 vector registers (%zu bytes)", vector_bytes);
 
     // store csr regs
     buffer_offset = cpt_percpu_layout->csr_reg_cpt_addr;
