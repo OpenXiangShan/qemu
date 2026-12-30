@@ -85,8 +85,9 @@ inline uint64_t simpoint_get_next_instructions(NEMUState *ns)
         return g_array_index(ns->simpoint_info.bbv_limits, uint64_t,
                              GPOINTER_TO_UINT(first_insns_item->data));
     }
-    return GPOINTER_TO_UINT(first_insns_item->data) *
-           ns->nemu_args.cpt_interval;
+    uint64_t start = GPOINTER_TO_UINT(first_insns_item->data) *
+                     ns->nemu_args.cpt_interval;
+    return start - MIN(start, ns->nemu_args.warmup_interval);
 }
 
 MODE_DEF_HELPER(simpoint,

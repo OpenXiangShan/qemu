@@ -165,7 +165,8 @@ static void vcpu_tb_exec(unsigned int cpu, void *userdata)
 {
     uint64_t prefix = settle_tb(cpu, userdata);
 
-    if (cpu == 0 && prefix - harts[0].start >= interval) {
+    /* Carry overshoot into the next interval without splitting TBs. */
+    if (cpu == 0 && active_blocks->len && prefix >= (row + 1) * interval) {
         output_bbv_vector();
     }
 }

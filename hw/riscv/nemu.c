@@ -681,7 +681,7 @@ static void nemu_machine_init(MachineState *machine)
                 RISCV_ACLINT_SWI_SIZE,
             RISCV_ACLINT_DEFAULT_MTIMER_SIZE, base_hartid, hart_count,
             RISCV_ACLINT_DEFAULT_MTIMECMP, RISCV_ACLINT_DEFAULT_MTIME,
-            NEMU_CLINT_TIMEBASE_FREQ, false);
+            NEMU_CLINT_TIMEBASE_FREQ, true);
 
         /* Per-socket interrupt controller */
         s->irqchip[i] = nemu_create_plic(memmap, i, base_hartid, hart_count);
