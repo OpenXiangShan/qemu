@@ -162,6 +162,7 @@ __attribute_maybe_unused__ void serializeRegs(int cpu_index, char *buffer, singl
     CPUState *cs = qemu_get_cpu(cpu_index);
     RISCVCPU *cpu = RISCV_CPU(&cs->parent_obj);
     CPURISCVState *env = cpu_env(cs);
+    const size_t vector_bytes = 32 * (size_t)cpu->cfg.vlenb;
     uint64_t buffer_offset=0;
     assert(cpt_percpu_layout);
 
@@ -180,18 +181,12 @@ __attribute_maybe_unused__ void serializeRegs(int cpu_index, char *buffer, singl
     }
     info_report("Writting float registers to checkpoint memory");
 
-    // store vector regs
+    /* TCG packs the 32 vector registers at a stride of vlenb bytes. */
     buffer_offset = cpt_percpu_layout->vector_reg_cpt_addr;
-    for (int i = 0; i < 32 * cpu->cfg.vlenb / 64; i++) {
-        memcpy(buffer + buffer_offset + i * 8, &env->vreg[i], 8);
-        if ((i + 1) % (2) == 0) {
-            info_report("[%lx]: 0x%016lx_%016lx",
-                        (uint64_t)VECTOR_REG_CPT_ADDR + (i - 1) * 8, env->vreg[i - 1],
-                        env->vreg[i]);
-        }
-    }
-    info_report("Writting 32 * %d vector registers to checkpoint memory",
-            cpu->cfg.vlenb / 64);
+    assert(vector_bytes <= sizeof(env->vreg));
+    assert(buffer_offset + vector_bytes <= cpt_percpu_layout->vector_reg_done);
+    memcpy(buffer + buffer_offset, env->vreg, vector_bytes);
+    info_report("Saved 32 vector registers (%zu bytes)", vector_bytes);
 
     // store csr regs
     buffer_offset = cpt_percpu_layout->csr_reg_cpt_addr;
@@ -320,15 +315,11 @@ __attribute_maybe_unused__ void serializeRegs(int cpu_index, char *buffer, singl
     memcpy(buffer+buffer_offset,&tmp_mtime_cmp,8);
     info_report("Writting mtime_cmp registers to checkpoint memory: %lx %x",tmp_mtime_cmp,CLINT_MMIO+CLINT_MTIMECMP+(cpu_index*8));
 
-    // multicore will use global time
-    uint64_t tmp_mtime;
-    if (arg_mtime == 0) {
+    /* A frozen multicore timestamp can itself be zero. */
+    uint64_t tmp_mtime = arg_mtime;
+    if (all_cpu_num == 1) {
         physical_memory_read(CLINT_MMIO + CLINT_MTIME, &tmp_mtime, 8);
-    }else {
-        tmp_mtime = arg_mtime;
     }
-    physical_memory_read(CLINT_MMIO + CLINT_MTIME, &tmp_mtime, 8);
-    info_report("Read time value %lx", tmp_mtime);
 
     buffer_offset=cpt_percpu_layout->mtime_cpt_addr;
     memcpy(buffer + buffer_offset, &tmp_mtime, 8);

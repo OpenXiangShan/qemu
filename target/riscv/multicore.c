@@ -1,5 +1,6 @@
 #ifndef CONFIG_USER_ONLY
 #include "qemu/osdep.h"
+#include "plugins/qemu-plugin.h"
 #include "checkpoint/checkpoint.h"
 #include "cpu_bits.h"
 #include "exec/cpu-common.h"
@@ -28,6 +29,16 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+uint64_t qemu_plugin_riscv_insns(unsigned int vcpu_index)
+{
+    CPUState *cs = current_cpu;
+
+    if (!cs || cs->cpu_index != vcpu_index) {
+        cs = qemu_get_cpu(vcpu_index);
+    }
+    return RISCV_CPU(cs)->env.profiling_insns;
+}
 
 static uint64_t global_mtime = 0;
 gint simpoint_checkpoint_exit = 0;
@@ -70,8 +81,13 @@ inline uint64_t simpoint_get_next_instructions(NEMUState *ns)
         return UINT64_MAX;
     }
 
-    return GPOINTER_TO_UINT(first_insns_item->data) *
-           ns->nemu_args.cpt_interval;
+    if (ns->simpoint_info.bbv_limits) {
+        return g_array_index(ns->simpoint_info.bbv_limits, uint64_t,
+                             GPOINTER_TO_UINT(first_insns_item->data));
+    }
+    uint64_t start = GPOINTER_TO_UINT(first_insns_item->data) *
+                     ns->nemu_args.cpt_interval;
+    return start - MIN(start, ns->nemu_args.warmup_interval);
 }
 
 MODE_DEF_HELPER(simpoint,
@@ -209,37 +225,33 @@ serialize(uint64_t memory_addr, int cpu_idx, int cpus, uint64_t inst_count)
     checkpoint_header cpt_header = default_cpt_header;
     single_core_rvgc_rvv_rvh_memlayout cpt_percpu_layout =
         single_core_rvgcvh_default_memlayout;
-    uint64_t serialize_reg_base_addr;
-    bool using_gcpt_mmio = false;
-    char *hardware_status_buffer = (char *)ns->gcpt_memory;
+    char *buffer = ns->gcpt_memory;
+    uint64_t offset = memory_addr - BOOT_CODE;
 
-    cpt_header.cpu_num = ms->smp.cpus;
-
-#ifdef USING_PROTOBUF
-
-
-    serialize_reg_base_addr =
-        (uint64_t)cpt_header.cpt_offset + (uint64_t)hardware_status_buffer;
-
-    cpt_header_encode(hardware_status_buffer, &cpt_header, &cpt_percpu_layout);
-#else
-    serialize_reg_base_addr = (uint64_t)hardware_status_buffer;
-
+    cpt_header.cpu_num = cpus;
+#ifndef USING_PROTOBUF
+    cpt_header.cpt_offset = 0;
 #endif
-
+    size_t size = cpt_header.cpt_offset + cpus * cpt_header.single_core_size;
+    if (size > NEMU_GCPT_SIZE || offset > ms->ram_size ||
+        size > ms->ram_size - offset) {
+        error_report("Checkpoint state (%zu bytes) exceeds GCPT buffer or RAM",
+                     size);
+        exit(EXIT_FAILURE);
+    }
+#ifdef USING_PROTOBUF
+    if (!cpt_header_encode(buffer, &cpt_header, &cpt_percpu_layout)) {
+        error_report("Failed to encode checkpoint header");
+        exit(EXIT_FAILURE);
+    }
+#endif
     for (int i = 0; i < cpus; i++) {
-        serializeRegs(i, (char *)(serialize_reg_base_addr + i * (1024 * 1024)),
-                      &cpt_percpu_layout, cpt_header.cpu_num, global_mtime);
-        info_report("buffer %d serialize success, start addr %lx", i,
-                    serialize_reg_base_addr + (i * 1024 * 1024));
+        serializeRegs(i, buffer + cpt_header.cpt_offset +
+                      i * cpt_header.single_core_size, &cpt_percpu_layout,
+                      cpus, global_mtime);
     }
-
-    if (!using_gcpt_mmio) {
-        physical_memory_write(memory_addr, hardware_status_buffer,
-                              cpt_header.cpt_offset + 1024 * 1024 * cpus);
-    }
-    return serialize_pmem(inst_count, false, hardware_status_buffer,
-                          cpt_header.cpt_offset + 1024 * 1024 * cpus);
+    physical_memory_write(memory_addr, buffer, size);
+    return serialize_pmem(inst_count, false, buffer, size);
 }
 
 static inline bool simpoint_hart0_driven(NEMUState *ns)
@@ -361,7 +373,7 @@ static void try_sync(NEMUState* ns, uint64_t icount, int cpu_idx,
 }
 
 void check_exit(uint64_t icount) {
-    if (simpoint_checkpoint_exit) {
+    if (g_atomic_int_get(&simpoint_checkpoint_exit)) {
         // exit;
         printf("icount instructions = %ld\n", icount);
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
@@ -401,6 +413,12 @@ __attribute_maybe_unused__ static inline void multicore_try_take_cpt(NEMUState* 
 
             if (serialize(0x80300000, cpu_idx, ns->sync_info.cpus,
                           icount)) {
+                if (ns->simpoint_info.bbv_limits) {
+                    for (int h = 0; h < ns->sync_info.cpus; h++) {
+                        info_report("BBV checkpoint hart %d prefix %" PRId64,
+                                    h, relative_kernel_exec_insns(ns, h));
+                    }
+                }
                 /* Consume the SimPoint only after its checkpoint is written. */
                 ns->cpt_func.update_cpt_limit_instructions(ns, icount);
                 ns->cpt_func.after_take_cpt(ns, cpu_idx);

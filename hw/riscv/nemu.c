@@ -24,6 +24,8 @@
 
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "qemu/cutils.h"
+#include "qemu/bswap.h"
 #include "qapi/error.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
@@ -88,7 +90,7 @@ static const MemMapEntry nemu_memmap[] = {
     [NEMU_PLIC] = { 0x3c000000, 0x4000000 },
     [NEMU_CLINT] = { 0x38000000, 0x10000 },
     [NEMU_UART0] = { 0x310b0000, 0x10000 },
-    [NEMU_GCPT] = { 0x50000000, 0x8000000 },
+    [NEMU_GCPT] = { 0x50000000, NEMU_GCPT_SIZE },
     [NEMU_DRAM] = { 0x80000000, 0x0 },
 };
 
@@ -97,7 +99,7 @@ static int load_checkpoint(MachineState *machine, const char *checkpoint_path)
     NEMUState *s = NEMU_MACHINE(machine);
     int fd = -1;
     int64_t compressed_size;
-    int64_t decompress_result;
+    size_t decompress_result;
     char *compress_file_buf = NULL;
     int64_t load_compressed_size;
 
@@ -111,8 +113,9 @@ static int load_checkpoint(MachineState *machine, const char *checkpoint_path)
         }
 
         compressed_size = lseek(fd, 0, SEEK_END);
-        if (compressed_size == 0) {
-            error_report("Checkpoint size could not be zero");
+        if (compressed_size <= 0) {
+            error_report("Invalid checkpoint size");
+            close(fd);
             return -1;
         }
         lseek(fd, 0, SEEK_SET);
@@ -151,14 +154,29 @@ static int load_checkpoint(MachineState *machine, const char *checkpoint_path)
         frame_content_size =
             ZSTD_getFrameContentSize(compress_file_buf, compressed_size);
 
-        decompress_result = ZSTD_decompress(s->memory, frame_content_size,
+        if (frame_content_size == ZSTD_CONTENTSIZE_ERROR ||
+            frame_content_size == ZSTD_CONTENTSIZE_UNKNOWN ||
+            !frame_content_size || frame_content_size > machine->ram_size) {
+            error_report("Invalid checkpoint size %" PRIu64 " for RAM %" PRIu64,
+                         frame_content_size, machine->ram_size);
+            g_free(compress_file_buf);
+            return -1;
+        }
+
+        decompress_result = ZSTD_decompress(s->memory, machine->ram_size,
                                             compress_file_buf, compressed_size);
 
         g_free(compress_file_buf);
 
         if (ZSTD_isError(decompress_result)) {
-            error_report("Checkpoint decompress error, %s",
+            error_report("Checkpoint decompression failed: %s",
                          ZSTD_getErrorName(decompress_result));
+            return -1;
+        }
+        if (decompress_result != frame_content_size) {
+            error_report("Checkpoint decompression failed: expected %" PRIu64
+                         " bytes, got %zu", frame_content_size,
+                         decompress_result);
             return -1;
         }
 
@@ -176,37 +194,106 @@ static int load_gcpt_restore(MachineState *machine,
 {
     NEMUState *s = NEMU_MACHINE(machine);
     int fd = -1;
-    int gcpt_restore_file_size = 0;
-    int gcpt_restore_file_read_size = 0;
+    uint32_t gcpt_restore_file_size = 0;
+    int64_t file_len;
     if (gcpt_restore_path) {
         fd = open(gcpt_restore_path, O_RDONLY | O_BINARY);
         if (fd < 0) {
             error_report("Can't open gcpt_restore: %s", gcpt_restore_path);
             return -1;
         }
-        gcpt_restore_file_size = lseek(fd, 0, SEEK_END);
-        // for now gcpt_restore cannot bigger than 1M
-        if (gcpt_restore_file_size == 0 ||
-            gcpt_restore_file_size > 1 * 1024 * 1024) {
+        /* The GCPT prefix ends before the appended OpenSBI image. */
+        file_len = lseek(fd, 0, SEEK_END);
+        if (file_len < 8 || lseek(fd, 4, SEEK_SET) < 0 ||
+            read(fd, &gcpt_restore_file_size, sizeof(uint32_t)) !=
+            sizeof(uint32_t)) {
+            error_report("Cannot read GCPT header: %s", gcpt_restore_path);
             close(fd);
-            error_report("Gcpt size is zero or too large");
             return -1;
         }
-        lseek(fd, 0, SEEK_SET);
-
-        if (read(fd, s->memory, gcpt_restore_file_size) !=
+        gcpt_restore_file_size = le32_to_cpu(gcpt_restore_file_size);
+        if (gcpt_restore_file_size < 8 || gcpt_restore_file_size > file_len ||
+            gcpt_restore_file_size > MiB ||
+            gcpt_restore_file_size > machine->ram_size ||
+            lseek(fd, 0, SEEK_SET) < 0 ||
+            read(fd, s->memory, gcpt_restore_file_size) !=
             gcpt_restore_file_size) {
+            error_report("Invalid or incomplete GCPT prefix: %s",
+                         gcpt_restore_path);
             close(fd);
-            error_report("File read error, file size: %d, read size %d",
-                         gcpt_restore_file_size, gcpt_restore_file_read_size);
             return -1;
         }
         close(fd);
     }
-    info_report("load gcpt_restore success, load size %d, file_path %s",
+    info_report("load gcpt_restore success, load size %u, file_path %s",
                 gcpt_restore_file_size, gcpt_restore_path);
 
     return 1;
+}
+
+/*
+ * Preserve the SimPoint row number for sorting, weights and filenames.
+ * Only the trigger uses the (potentially much larger) instruction prefix.
+ */
+static void load_bbv_limits(NEMUState *s)
+{
+    const char *path = s->nemu_args.bbv_meta;
+    unsigned int cpus = MACHINE(s)->smp.max_cpus;
+    g_autoptr(GString) header = g_string_new("row\tinterval\tharts");
+    uint64_t previous[NEMU_CPUS_MAX] = { 0 };
+    char line[128 + 80 * NEMU_CPUS_MAX];
+    GArray *limits = g_array_new(false, false, sizeof(uint64_t));
+    FILE *fp = fopen(path, "r");
+
+    for (unsigned int h = 0; h < cpus; h++) {
+        g_string_append_printf(header, "\tstart%u\tend%u\tsum%u", h, h, h);
+    }
+    g_string_append(header, "\tactive\n");
+    if (!fp || !fgets(line, sizeof(line), fp) || strcmp(line, header->str)) {
+        error_report("Cannot read BBV metadata header from %s", path);
+        exit(1);
+    }
+    while (fgets(line, sizeof(line), fp)) {
+        const char *p = line;
+        uint64_t fields[3 + 3 * NEMU_CPUS_MAX];
+        uint64_t warm = s->nemu_args.warmup_interval;
+        uint64_t limit;
+
+        for (unsigned int i = 0; i < 3 + 3 * cpus; i++) {
+            if (!g_ascii_isdigit(*p) || qemu_strtou64(p, &p, 10, &fields[i]) ||
+                *p++ != '\t') {
+                goto invalid;
+            }
+        }
+        if (fields[0] != limits->len ||
+            fields[1] != s->nemu_args.cpt_interval || fields[2] != cpus ||
+            !fields[5] || strlen(p) != cpus + 1 || p[cpus] != '\n') {
+            goto invalid;
+        }
+        for (unsigned int h = 0; h < cpus; h++) {
+            uint64_t *v = &fields[3 + 3 * h];
+
+            if ((h >= MACHINE(s)->smp.cpus && v[1]) ||
+                (limits->len && previous[h] != v[0]) ||
+                v[1] < v[0] || v[1] - v[0] != v[2] ||
+                p[h] != (v[2] ? '1' : '0')) {
+                goto invalid;
+            }
+            previous[h] = v[1];
+        }
+        limit = fields[3] - MIN(fields[3], warm);
+        g_array_append_val(limits, limit);
+    }
+    if (ferror(fp) || !limits->len) {
+        goto invalid;
+    }
+    fclose(fp);
+    s->simpoint_info.bbv_limits = limits;
+    return;
+
+invalid:
+    error_report("Invalid BBV metadata in %s at row %u", path, limits->len);
+    exit(1);
 }
 
 static void init_limit_instructions(MachineState *machine)
@@ -217,6 +304,9 @@ static void init_limit_instructions(MachineState *machine)
 
     if (s->nemu_args.checkpoint_mode == SimpointCheckpointing) {
         assert(s->nemu_args.cpt_interval);
+        if (s->nemu_args.bbv_meta) {
+            load_bbv_limits(s);
+        }
         info_report("Taking simpoint checkpionts with cpt interval %lu warmup "
                     "interval %lu",
                     s->nemu_args.cpt_interval,
@@ -232,16 +322,57 @@ static void init_limit_instructions(MachineState *machine)
         simpoints_file = fopen(simpoints_path->str, "r");
         weights_file = fopen(weights_path->str, "r");
 
-        assert(simpoints_file);
-        assert(weights_file);
+        if (!simpoints_file || !weights_file) {
+            error_report("Cannot open %s or %s", simpoints_path->str,
+                         weights_path->str);
+            exit(EXIT_FAILURE);
+        }
 
-        uint64_t simpoint_location, simpoint_id, weight_id;
-        char weight[128];
+        g_autofree char *point_line = NULL, *weight_line = NULL;
+        size_t point_size = 0, weight_size = 0;
+        for (unsigned row = 1; ; row++) {
+            ssize_t np = getline(&point_line, &point_size, simpoints_file);
+            ssize_t nw = getline(&weight_line, &weight_size, weights_file);
+            char point[32], id[32], weight[128], wid[32], extra;
+            uint64_t simpoint_location, simpoint_id, weight_id;
+            double value;
 
-        while (fscanf(simpoints_file, "%lu %lu\n", &simpoint_location,
-                      &simpoint_id) != EOF &&
-               fscanf(weights_file, "%s %lu\n", weight, &weight_id) != EOF) {
-            assert(weight_id == simpoint_id);
+            GArray *limits = s->simpoint_info.bbv_limits;
+
+            if (np < 0 && nw < 0 && feof(simpoints_file) &&
+                feof(weights_file) && row > 1) {
+                break;
+            }
+            if (np < 0 || nw < 0 || strlen(point_line) != np ||
+                strlen(weight_line) != nw ||
+                sscanf(point_line, "%31s%*[ \t]%31s %c",
+                       point, id, &extra) != 2 ||
+                sscanf(weight_line, "%127s%*[ \t]%31s %c",
+                       weight, wid, &extra) != 2 ||
+                parse_uint(point, NULL, 10, &simpoint_location) ||
+                simpoint_location > INT_MAX ||
+                parse_uint(id, NULL, 10, &simpoint_id) ||
+                parse_uint(wid, NULL, 10, &weight_id) ||
+                weight_id != simpoint_id ||
+                qemu_strtod_finite(weight, NULL, &value) || value < 0 ||
+                value > 1) {
+                error_report("Invalid or mismatched simpoints0/weights0 row %u",
+                             row);
+                exit(EXIT_FAILURE);
+            }
+            if (limits) {
+                if (g_list_find(s->simpoint_info.cpt_instructions,
+                                GINT_TO_POINTER(simpoint_location))) {
+                    error_report("Duplicate SimPoint row %" PRIu64,
+                                 simpoint_location);
+                    exit(1);
+                }
+                if (simpoint_location >= limits->len) {
+                    error_report("No BBV metadata for SimPoint row %" PRIu64,
+                                 simpoint_location);
+                    exit(1);
+                }
+            }
             GString *weight_str = g_string_new(weight);
 
             s->simpoint_info.cpt_instructions =
@@ -438,10 +569,14 @@ static void nemu_load_firmware(MachineState *machine)
 
     if (s->nemu_args.checkpoint) {
         info_report("Load checkpoint: %s", s->nemu_args.checkpoint);
-        g_assert(load_checkpoint(machine, s->nemu_args.checkpoint));
+        if (load_checkpoint(machine, s->nemu_args.checkpoint) < 0) {
+            exit(EXIT_FAILURE);
+        }
         if (s->nemu_args.gcpt_restore) {
             info_report("Load gcpt_restore: %s", s->nemu_args.gcpt_restore);
-            g_assert(load_gcpt_restore(machine, s->nemu_args.gcpt_restore));
+            if (load_gcpt_restore(machine, s->nemu_args.gcpt_restore) < 0) {
+                exit(EXIT_FAILURE);
+            }
         }
         // load checkpoint donot need to load bios or kernel
         goto prepare_start;
@@ -546,7 +681,7 @@ static void nemu_machine_init(MachineState *machine)
                 RISCV_ACLINT_SWI_SIZE,
             RISCV_ACLINT_DEFAULT_MTIMER_SIZE, base_hartid, hart_count,
             RISCV_ACLINT_DEFAULT_MTIMECMP, RISCV_ACLINT_DEFAULT_MTIME,
-            NEMU_CLINT_TIMEBASE_FREQ, false);
+            NEMU_CLINT_TIMEBASE_FREQ, true);
 
         /* Per-socket interrupt controller */
         s->irqchip[i] = nemu_create_plic(memmap, i, base_hartid, hart_count);
@@ -559,7 +694,7 @@ static void nemu_machine_init(MachineState *machine)
                                 mask_rom);
 
     // memory
-    s->memory = g_malloc(machine->ram_size);
+    s->memory = g_malloc0(machine->ram_size);
     memory_region_init_ram_ptr(nemu_memory, NULL, "riscv.nemu.ram",
                                machine->ram_size, s->memory);
     /* register system main memory (actual RAM) */
@@ -650,7 +785,19 @@ static void nemu_machine_set_warmup_interval(Object *obj, const char *value,
                                              Error **errp)
 {
     NEMUState *ms = NEMU_MACHINE(obj);
-    ms->nemu_args.warmup_interval = atol(value);
+    if (!g_ascii_isdigit(*value) ||
+        qemu_strtou64(value, NULL, 10, &ms->nemu_args.warmup_interval)) {
+        error_setg(errp, "Invalid warmup-interval '%s'", value);
+    }
+}
+
+static void nemu_machine_set_bbv_meta(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NEMUState *s = NEMU_MACHINE(obj);
+
+    g_free(s->nemu_args.bbv_meta);
+    s->nemu_args.bbv_meta = g_strdup(value);
 }
 
 static void nemu_machine_set_simpoint_path(Object *obj, const char *value,
@@ -734,6 +881,8 @@ static void nemu_machine_class_init(ObjectClass *oc, const void *data)
                                   nemu_machine_set_cpt_interval);
     object_class_property_add_str(oc, "warmup-interval", NULL,
                                   nemu_machine_set_warmup_interval);
+    object_class_property_add_str(oc, "bbv-meta", NULL,
+                                  nemu_machine_set_bbv_meta);
     object_class_property_add_str(oc, "simpoint-path", NULL,
                                   nemu_machine_set_simpoint_path);
     object_class_property_add_str(oc, "workload", NULL,
