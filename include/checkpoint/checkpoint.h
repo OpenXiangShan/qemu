@@ -43,7 +43,12 @@ void single_core_try_take_cpt(NEMUState* ns, uint64_t icount, int cpu_idx, bool 
 void try_take_cpt(NEMUState *ns ,uint64_t inst_count, int cpu_idx, bool exit_sync_period);
 void multicore_checkpoint_init(MachineState *ns);
 void checkpoint_gen_empty_callback(void);
+void checkpoint_gen_looppoint_callback(uint32_t opcode);
 uint64_t simpoint_get_next_instructions(NEMUState *ns);
 void set_simpoint_checkpoint_exit(void);
 void check_exit(uint64_t icount);
+void looppoint_checkpoint_observe(NEMUState *ns, uint64_t pc, int cpu_idx,
+                                  uint64_t icount, uint32_t opcode);
+void looppoint_write_marker_snapshot(NEMUState *ns, const char *checkpoint_path,
+                                     uint64_t current_pc);
 #endif

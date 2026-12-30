@@ -40,15 +40,16 @@ bool serialize_pmem(uint64_t inst_count, int using_gcpt_mmio,
     char filepath[FILEPATH_BUF_SIZE];
 
     //prepare path
-    if (ns->nemu_args.checkpoint_mode == SimpointCheckpointing) {
+    if (ns->nemu_args.checkpoint_mode == SimpointCheckpointing ||
+        ns->nemu_args.checkpoint_mode == LoopPointCheckpointing) {
         GList *path_item = g_list_first(ns->path_manager.checkpoint_path_list);
         if (path_item == NULL ||
             g_strlcpy(filepath, ((GString *)path_item->data)->str,
                       sizeof(filepath)) >= sizeof(filepath)) {
-            error_report("invalid or oversized SimPoint checkpoint path");
+            error_report("invalid or oversized sampled checkpoint path");
             return false;
         }
-        info_report("prepare for generate checkpoint path %s inst_count %ld pmem_size %ld", filepath, inst_count, guest_pmem_size);
+        info_report("prepare for generate checkpoint path %s boundary_count %ld pmem_size %ld", filepath, inst_count, guest_pmem_size);
     }else if(ns->nemu_args.checkpoint_mode==UniformCheckpointing || ns->nemu_args.checkpoint_mode == SyncUniformCheckpoint){
         if (snprintf(filepath, sizeof(filepath), "%s/%ld/_%ld_.gz",
                      ns->path_manager.uniform_path->str, inst_count,

@@ -6,6 +6,7 @@
 #include "hw/core/sysbus.h"
 #include "stdint.h"
 #include "checkpoint/directed_tbs.h"
+#include "checkpoint/looppoint-core.h"
 
 #define NEMU_CPUS_MAX 128
 #define NEMU_CPUS_MIN 1
@@ -80,6 +81,13 @@ typedef struct SimpointInfo{
     GList *weights;
 }SimpointInfo_t;
 
+typedef struct LoopPointTarget {
+    guint region_id;
+    uint64_t pc;
+    uint64_t count;
+    bool require_taken_branch;
+} LoopPointTarget;
+
 typedef struct sync_info{
     gint cpus;
     gint *online;
@@ -103,6 +111,7 @@ enum CheckpointMode{
     SimpointCheckpointing,
     UniformCheckpointing,
     SyncUniformCheckpoint,
+    LoopPointCheckpointing,
 };
 
 typedef enum{
@@ -116,6 +125,7 @@ typedef struct{
     char *checkpoint;
     char *gcpt_restore;
     char *simpoint_path;
+    char *looppoint_targets_path;
 
     GString *config_name;
     GString *base_dir;
@@ -140,6 +150,14 @@ struct NEMUState{
     Checkpoint_t checkpoint_info;
     PathManager_t path_manager;
     SimpointInfo_t simpoint_info;
+    GPtrArray *looppoint_targets;
+    GHashTable *looppoint_pc_counts;
+    LPBranchTracker looppoint_branches[NEMU_CPUS_MAX];
+    GMutex looppoint_lock;
+    gint looppoint_pending;
+    guint looppoint_next;
+    uint64_t looppoint_resume_pc;
+    gchar *looppoint_error;
     SyncInfo_t sync_info;
     CheckpointFunc cpt_func;
 
@@ -156,6 +174,8 @@ struct NEMUState{
     char* gcpt_memory;
 
     DeviceState *irqchip[NEMU_CPUS_MAX];
+
+    bool keep_guest_timer_interrupts;
 };
 
 

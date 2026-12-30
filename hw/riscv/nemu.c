@@ -52,6 +52,7 @@
 #include <zstd.h>
 #include <zlib.h>
 #include "checkpoint/checkpoint.h"
+#include "checkpoint/looppoint-core.h"
 
 enum {
     RTC_IRQ = 11,
@@ -257,6 +258,9 @@ static void init_limit_instructions(MachineState *machine)
         fclose(simpoints_file);
         fclose(weights_file);
 
+    } else if (s->nemu_args.checkpoint_mode == LoopPointCheckpointing) {
+        /* Marker targets replace the instruction-limit initialization. */
+        return;
     } else if (s->nemu_args.checkpoint_mode == UniformCheckpointing) {
         info_report("Taking uniform checkpionts with interval %lu",
                     s->nemu_args.cpt_interval);
@@ -322,6 +326,52 @@ static void replace_space(gpointer data, gpointer user_data)
 }
 
 
+static void load_looppoint_targets(NEMUState *s, const char *base_output_path)
+{
+    g_autofree char *contents = NULL;
+    gsize length = 0;
+    g_auto(GStrv) lines = NULL;
+
+    if (!s->nemu_args.looppoint_targets_path ||
+        !g_file_get_contents(s->nemu_args.looppoint_targets_path,
+                             &contents, &length, NULL)) {
+        error_report("LoopPoint checkpoint mode requires a readable target file");
+        exit(1);
+    }
+    lines = g_strsplit(contents, "\n", -1);
+    s->looppoint_targets = g_ptr_array_new_with_free_func(g_free);
+    s->path_manager.checkpoint_path_list = NULL;
+    for (guint i = 0; lines[i]; i++) {
+        LPTarget parsed;
+        LoopPointTarget *target;
+        if (!lines[i][0] || lines[i][0] == '#') continue;
+        if (!lp_parse_target_line(lines[i], &parsed)) {
+            error_report("invalid LoopPoint target line %u", i + 1);
+            exit(1);
+        }
+        target = g_new0(LoopPointTarget, 1);
+        target->region_id = parsed.region_id;
+        target->pc = parsed.pc;
+        target->count = parsed.count;
+        target->require_taken_branch = parsed.require_taken_branch;
+        g_ptr_array_add(s->looppoint_targets, target);
+        GString *path = g_string_new(NULL);
+        g_string_printf(path, "%s/%u/_%u_1.zstd", base_output_path,
+                        target->region_id, target->region_id);
+        s->path_manager.checkpoint_path_list =
+            g_list_append(s->path_manager.checkpoint_path_list, path);
+        info_report("LoopPoint checkpoint target region %u global PC 0x%" PRIx64
+                    " count %" PRIu64 " kind %s path %s", target->region_id,
+                    target->pc, target->count,
+                    target->require_taken_branch ? "taken" : "pc", path->str);
+        continue;
+    }
+    if (s->looppoint_targets->len == 0) {
+        error_report("LoopPoint target file contains no regions");
+        exit(1);
+    }
+}
+
 static void init_path_manager(MachineState *machine)
 {
     NEMUState *s = NEMU_MACHINE(machine);
@@ -347,7 +397,9 @@ static void init_path_manager(MachineState *machine)
     info_report("PathManager: Checkpoint output path %s", base_output_path);
 
     // prepare simpoint path for init serializer
-    if (s->nemu_args.checkpoint_mode == SimpointCheckpointing) {
+    if (s->nemu_args.checkpoint_mode == LoopPointCheckpointing) {
+        load_looppoint_targets(s, base_output_path);
+    } else if (s->nemu_args.checkpoint_mode == SimpointCheckpointing) {
         assert(s->nemu_args.simpoint_path);
         s->path_manager.simpoint_path = g_string_new(s->nemu_args.simpoint_path);
         g_string_printf(s->path_manager.simpoint_path, "%s/%s",
@@ -394,6 +446,11 @@ static void init_path_manager(MachineState *machine)
 
         g_list_foreach(s->path_manager.checkpoint_path_list, check_path, NULL);
         g_list_foreach(s->simpoint_info.cpt_instructions, check_instrs, NULL);
+    } else if (s->nemu_args.checkpoint_mode == LoopPointCheckpointing) {
+        if (s->path_manager.checkpoint_path_list == NULL) {
+            error_report("LoopPoint produced no checkpoint output paths");
+            exit(1);
+        }
     } else if (s->nemu_args.checkpoint_mode == UniformCheckpointing || s->nemu_args.checkpoint_mode == SyncUniformCheckpoint) {
         s->path_manager.uniform_path = g_string_new(base_output_path);
         g_string_printf(s->path_manager.uniform_path, "%s/%s", base_output_path,
@@ -546,7 +603,7 @@ static void nemu_machine_init(MachineState *machine)
                 RISCV_ACLINT_SWI_SIZE,
             RISCV_ACLINT_DEFAULT_MTIMER_SIZE, base_hartid, hart_count,
             RISCV_ACLINT_DEFAULT_MTIMECMP, RISCV_ACLINT_DEFAULT_MTIME,
-            NEMU_CLINT_TIMEBASE_FREQ, false);
+            NEMU_CLINT_TIMEBASE_FREQ, true);
 
         /* Per-socket interrupt controller */
         s->irqchip[i] = nemu_create_plic(memmap, i, base_hartid, hart_count);
@@ -681,6 +738,14 @@ static void nemu_machine_set_limit_instructions(Object *obj, const char* value,
     ns->nemu_args.limit_instrucitons = atol(value);
 }
 
+static void nemu_machine_set_looppoint_targets(Object *obj, const char *value,
+                                                Error **errp)
+{
+    NEMUState *ns = NEMU_MACHINE(obj);
+    g_free(ns->nemu_args.looppoint_targets_path);
+    ns->nemu_args.looppoint_targets_path = g_strdup(value);
+}
+
 static void nemu_machine_set_checkpoint_mode(Object *obj, const char *value,
                                              Error **errp)
 {
@@ -693,13 +758,26 @@ static void nemu_machine_set_checkpoint_mode(Object *obj, const char *value,
         ms->nemu_args.checkpoint_mode = UniformCheckpointing;
     } else if (strcmp(value, "SyncUniformCheckpoint") == 0) {
         ms->nemu_args.checkpoint_mode = SyncUniformCheckpoint;
+    } else if (strcmp(value, "LoopPointCheckpoint") == 0) {
+        ms->nemu_args.checkpoint_mode = LoopPointCheckpointing;
     } else {
         ms->nemu_args.checkpoint_mode = NoCheckpoint;
         error_setg(errp, "Invalid checkpoint mode");
         error_append_hint(
-            errp, "Valid values are Nocheckpoint, SimpointCheckpoint, and "
-                  "UniformCheckpoint.\n");
+            errp, "Valid values are NoCheckpoint, SimpointCheckpoint, UniformCheckpoint, "
+                  "SyncUniformCheckpoint, and LoopPointCheckpoint.\n");
     }
+}
+
+static bool nemu_machine_get_keep_guest_timers(Object *obj, Error **errp)
+{
+    return NEMU_MACHINE(obj)->keep_guest_timer_interrupts;
+}
+
+static void nemu_machine_set_keep_guest_timers(Object *obj, bool value,
+                                              Error **errp)
+{
+    NEMU_MACHINE(obj)->keep_guest_timer_interrupts = value;
 }
 
 static void nemu_machine_class_init(ObjectClass *oc, const void *data)
@@ -736,10 +814,15 @@ static void nemu_machine_class_init(ObjectClass *oc, const void *data)
                                   nemu_machine_set_warmup_interval);
     object_class_property_add_str(oc, "simpoint-path", NULL,
                                   nemu_machine_set_simpoint_path);
+    object_class_property_add_str(oc, "looppoint-targets", NULL,
+                                  nemu_machine_set_looppoint_targets);
     object_class_property_add_str(oc, "workload", NULL,
                                   nemu_machine_set_workload_name);
     object_class_property_add_str(oc, "checkpoint-mode", NULL,
                                   nemu_machine_set_checkpoint_mode);
+    object_class_property_add_bool(oc, "keep-guest-timer-interrupts",
+                                  nemu_machine_get_keep_guest_timers,
+                                  nemu_machine_set_keep_guest_timers);
     object_class_property_add_bool(oc, "skip-boot", NULL,
                                   nemu_machine_set_skip_boot);
     object_class_property_add_str(oc, "limit-instructions", NULL,

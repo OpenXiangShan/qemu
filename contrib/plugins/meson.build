@@ -9,6 +9,7 @@ contrib_plugins = [
 'howvec.c',
 'hwprofile.c',
 'ips.c',
+'looppoint.c',
 'profiling.c',
 'profilingv2.c',
 'stoptrigger.c',
@@ -34,6 +35,7 @@ t = []
 if get_option('plugins')
   foreach i : contrib_plugins
     t += shared_module(fs.stem(i), files(i),
+                       include_directories: include_directories('../../include'),
                        dependencies: plugins_deps)
   endforeach
 endif

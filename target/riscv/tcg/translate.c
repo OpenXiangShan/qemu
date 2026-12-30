@@ -30,6 +30,7 @@
 #include "semihosting/semihost.h"
 #ifndef CONFIG_USER_ONLY
 #include "checkpoint/checkpoint.h"
+extern NEMUState *local_nemu_state;
 #endif
 
 #include "internals.h"
@@ -1319,6 +1320,13 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx)
     /* Check for compressed insn */
     if (ctx->cur_insn_len == 2) {
         ctx->opcode = (uint16_t)opcode;
+#ifndef CONFIG_USER_ONLY
+        if (local_nemu_state &&
+            local_nemu_state->nemu_args.checkpoint_mode == LoopPointCheckpointing) {
+            gen_update_pc(ctx, 0);
+            checkpoint_gen_looppoint_callback(ctx->opcode);
+        }
+#endif
         /*
          * The Zca extension is added as way to refer to instructions in the C
          * extension that do not include the floating-point loads and stores
@@ -1336,6 +1344,13 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx)
                                                    MO_LE));
         }
         ctx->opcode = opcode;
+#ifndef CONFIG_USER_ONLY
+        if (local_nemu_state &&
+            local_nemu_state->nemu_args.checkpoint_mode == LoopPointCheckpointing) {
+            gen_update_pc(ctx, 0);
+            checkpoint_gen_looppoint_callback(ctx->opcode);
+        }
+#endif
 
         for (guint i = 0; i < ctx->decoders->len; ++i) {
             riscv_cpu_decode_fn func = g_ptr_array_index(ctx->decoders, i);

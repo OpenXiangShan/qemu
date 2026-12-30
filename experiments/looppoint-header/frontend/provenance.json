@@ -1,0 +1,15 @@
+{
+  "description": "Historical source derivation, not hashes of the current edited sources. Current versions are identified by Git.",
+  "derived_from": {
+    "looppoint.c": {
+      "source": "/nfs/home/zhengzhongqiang/WorkL3Prefetch/looppoint-experiments/20261118-matrix-openmp-full/frontend/looppoint.c",
+      "sha256": "17f4a52867f5531eddcfbf481afa575218995336c3183689dc505c987de98a53"
+    },
+    "checkpoint/looppoint-core.h": {
+      "source": "/nfs/home/zhengzhongqiang/WorkL3Prefetch/looppoint-experiments/20261118-matrix-openmp-full/frontend/checkpoint/looppoint-core.h",
+      "sha256": "590b859631b3ddb979098e6cd8708350a48b1f5711b478f7a37e2de6b2ffbbb0"
+    }
+  },
+  "core_implementation": "include/checkpoint/looppoint-core.h",
+  "compatibility_header": "experiments/looppoint-header/frontend/checkpoint/looppoint-core.h"
+}

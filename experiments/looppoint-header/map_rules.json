@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "policy_version": "splash2-rv64-four-layer-sync-v3",
+  "description": "Opt-in SPLASH-2 example only, never loaded implicitly; names seed review, while exact ELF ranges and dynamic evidence remain required.",
+  "pure_sync_symbols": [],
+  "symbol_rules": [
+    {
+      "rule_id": "glibc-condvar-private-helpers",
+      "pattern": "^__condvar_(confirm_wakeup|release_lock|dec_grefs|cancel_waiting|cleanup_waiting)$",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "glibc condition-variable waiter/reference-state helpers"
+    },
+    {
+      "rule_id": "posix-mutex-operations",
+      "pattern": "^_*(pthread_mutex_(lock|unlock|trylock|timedlock|clocklock))$",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "POSIX mutex operation implementations and aliases"
+    },
+    {
+      "rule_id": "posix-condition-variable-operations",
+      "pattern": "^_*(pthread_cond_(wait|timedwait|clockwait|signal|broadcast))$",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "POSIX condition-variable operation implementations and aliases"
+    },
+    {
+      "rule_id": "posix-barrier-operations",
+      "pattern": "^_*(pthread_barrier_(wait|init|destroy))$",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "POSIX barrier operation implementations and aliases"
+    },
+    {
+      "rule_id": "posix-thread-team-operations",
+      "pattern": "^_*(pthread_(create|join|detach))$",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "POSIX thread-team lifecycle implementations; application callbacks are outside these function intervals"
+    },
+    {
+      "rule_id": "glibc-low-level-lock-helpers",
+      "pattern": "^__lll_lock_(wait|wake)(_private)?$",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "glibc low-level lock helpers"
+    },
+    {
+      "rule_id": "glibc-futex-helpers",
+      "pattern": "^__futex_(abstimed_wait_common|abstimed_wait64|abstimed_wait_cancelable64|lock_pi64)$",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "glibc futex wait/wake helpers"
+    },
+    {
+      "rule_id": "source-lowered-barrier",
+      "pattern": "^__lp_sync_barrier_[0-9a-f]+$",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "Reviewed source barrier operations emitted by the same-build lowering pass; compiler and ELF evidence required by four-layer driver."
+    }
+  ],
+  "source_operation_rules": [
+    {
+      "rule_id": "splash2-expanded-barrier",
+      "macro": "BARRIER",
+      "evidence_script": "audit_barrier_markers.py",
+      "final_action": "CANDIDATE_ONLY",
+      "description": "Barrier operation and return event; completion is generation/all-hart dependent"
+    },
+    {
+      "rule_id": "splash2-barrier-cycle-capture",
+      "source_pattern": "build/rv64/profiling/obj/.*\\.c$",
+      "line_pattern": "^\\s*Cycle\\s*=\\s*\\(.*\\)\\.cycle;",
+      "context": "barrier_cycle_block",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "Inline read of the barrier generation/cycle value"
+    },
+    {
+      "rule_id": "splash2-barrier-arrival-counter",
+      "source_pattern": "build/rv64/profiling/obj/.*\\.c$",
+      "line_pattern": "^\\s*if\\s*\\(\\+\\+\\(.*\\)\\.counter\\s*!=",
+      "context": "barrier_cycle_block",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "Inline barrier arrival-counter update and final-arrival test"
+    },
+    {
+      "rule_id": "splash2-barrier-wait-loop",
+      "source_pattern": "build/rv64/profiling/obj/.*\\.c$",
+      "line_pattern": "^\\s*while\\s*\\(Cycle\\s*==\\s*\\(.*\\)\\.cycle\\)",
+      "context": "barrier_cycle_block",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "Inline barrier generation wait predicate"
+    },
+    {
+      "rule_id": "splash2-barrier-generation-advance",
+      "source_pattern": "build/rv64/profiling/obj/.*\\.c$",
+      "line_pattern": "^\\s*\\(.*\\)\\.cycle\\s*=\\s*!\\(.*\\)\\.cycle;",
+      "context": "barrier_cycle_block",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "Inline barrier generation advance"
+    },
+    {
+      "rule_id": "splash2-barrier-counter-reset",
+      "source_pattern": "build/rv64/profiling/obj/.*\\.c$",
+      "line_pattern": "^\\s*\\(.*\\)\\.counter\\s*=\\s*0;",
+      "context": "barrier_cycle_block",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "Inline barrier arrival-counter reset"
+    },
+    {
+      "rule_id": "splash2-pause-condition-test",
+      "source_pattern": "build/rv64/profiling/obj/.*\\.c$",
+      "line_pattern": "^\\s*if\\s*\\(.*\\.Flag\\s*==\\s*0\\)",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "Expanded PAUSE/WAITPAUSE readiness predicate"
+    },
+    {
+      "rule_id": "splash2-pause-flag-update",
+      "source_pattern": "build/rv64/profiling/obj/.*\\.c$",
+      "line_pattern": "^\\s*.*\\.Flag\\s*=\\s*[01];",
+      "semantic": "PURE_SYNC",
+      "required": false,
+      "description": "Expanded SETPAUSE/CLEARPAUSE readiness state update"
+    },
+    {
+      "rule_id": "splash2-lock-and-wait-macros",
+      "macros": [
+        "LOCK",
+        "UNLOCK",
+        "WAITPAUSE",
+        "SETPAUSE",
+        "CLEARPAUSE"
+      ],
+      "final_action": "SOURCE_MAPPING_REQUIRED",
+      "description": "Expanded source operation is not automatically a whole-function or whole-critical-section filter range"
+    },
+    {
+      "rule_id": "splash2-team-lifecycle-macros",
+      "macros": [
+        "CREATE",
+        "WAIT_FOR_END"
+      ],
+      "final_action": "MARK_CANDIDATE_ONLY",
+      "description": "Worker callbacks remain compute; team completion requires the full join-loop exit"
+    }
+  ],
+  "final_map_policy": {
+    "require_dynamic_coverage": true,
+    "unexecuted_action": "KEEP",
+    "unknown_action": "KEEP",
+    "mixed_action": "KEEP",
+    "compute_conflict_action": "KEEP",
+    "merge_adjacent_ranges_only": true,
+    "ai_review_is_input": false
+  },
+  "implementation_symbols": [
+    "__pthread_mutex_cond_lock",
+    "__pthread_mutex_unlock_usercnt"
+  ]
+}

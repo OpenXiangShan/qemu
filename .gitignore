@@ -20,3 +20,8 @@ GTAGS
 *.swp
 *.patch
 *.gcov
+
+# Local LoopPoint plugin builds; preserve referenced binaries outside source control.
+/build-gem5-backedge/
+/build-loop-header/
+__pycache__/

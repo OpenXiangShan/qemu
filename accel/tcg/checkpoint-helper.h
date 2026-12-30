@@ -1,1 +1,1 @@
-DEF_HELPER_FLAGS_2(checkpoint_sync_check, TCG_CALL_NO_RWG , void, i32, i64)
+DEF_HELPER_FLAGS_5(checkpoint_sync_check, 0, void, env, i32, i64, i64, i32)
