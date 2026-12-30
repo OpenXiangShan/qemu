@@ -1357,6 +1357,16 @@ void qemu_plugin_u64_set(qemu_plugin_u64 entry, unsigned int vcpu_index,
                          uint64_t val);
 
 /**
+ * qemu_plugin_riscv_insns() - read the RISC-V checkpoint instruction counter
+ * @vcpu_index: the calling vCPU, or a stopped vCPU at plugin exit
+ *
+ * Only exported by the RISC-V system emulator. Use from register-readable
+ * callbacks. Includes the target's exception/re-execution adjustments.
+ */
+QEMU_PLUGIN_API
+uint64_t qemu_plugin_riscv_insns(unsigned int vcpu_index);
+
+/**
  * qemu_plugin_u64_sum() - return sum of all vcpu entries in a scoreboard
  * @entry: entry to sum
  */

@@ -32,6 +32,7 @@
 
 #ifndef CONFIG_USER_ONLY
 #include "checkpoint/checkpoint.h"
+#include "qemu/error-report.h"
 
 extern GMutex sync_lock;
 void helper_nemu_trap(CPURISCVState *env, target_ulong a0) {
@@ -79,6 +80,13 @@ void helper_nemu_trap(CPURISCVState *env, target_ulong a0) {
         // exit when in simpoint profiling or normal running
         if (ns->sync_info.cpus > 1) {
             while (g_atomic_int_get(&ns->sync_info.online_cpus) != 0) {}
+        }
+        if (ns->simpoint_info.cpt_instructions) {
+            error_report("GOOD TRAP with %u unwritten SimPoint checkpoints",
+                         g_list_length(ns->simpoint_info.cpt_instructions));
+            qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR,
+                                                   EXIT_FAILURE);
+            return;
         }
         printf("Hit GOOD TRAP\n");
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);

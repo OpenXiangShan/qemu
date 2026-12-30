@@ -1,5 +1,6 @@
 #ifndef CONFIG_USER_ONLY
 #include "qemu/osdep.h"
+#include "plugins/qemu-plugin.h"
 #include "checkpoint/checkpoint.h"
 #include "cpu_bits.h"
 #include "exec/cpu-common.h"
@@ -28,6 +29,16 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+uint64_t qemu_plugin_riscv_insns(unsigned int vcpu_index)
+{
+    CPUState *cs = current_cpu;
+
+    if (!cs || cs->cpu_index != vcpu_index) {
+        cs = qemu_get_cpu(vcpu_index);
+    }
+    return RISCV_CPU(cs)->env.profiling_insns;
+}
 
 static uint64_t global_mtime = 0;
 gint simpoint_checkpoint_exit = 0;
@@ -70,6 +81,10 @@ inline uint64_t simpoint_get_next_instructions(NEMUState *ns)
         return UINT64_MAX;
     }
 
+    if (ns->simpoint_info.bbv_limits) {
+        return g_array_index(ns->simpoint_info.bbv_limits, uint64_t,
+                             GPOINTER_TO_UINT(first_insns_item->data));
+    }
     return GPOINTER_TO_UINT(first_insns_item->data) *
            ns->nemu_args.cpt_interval;
 }
@@ -357,7 +372,7 @@ static void try_sync(NEMUState* ns, uint64_t icount, int cpu_idx,
 }
 
 void check_exit(uint64_t icount) {
-    if (simpoint_checkpoint_exit) {
+    if (g_atomic_int_get(&simpoint_checkpoint_exit)) {
         // exit;
         printf("icount instructions = %ld\n", icount);
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
@@ -397,6 +412,12 @@ __attribute_maybe_unused__ static inline void multicore_try_take_cpt(NEMUState* 
 
             if (serialize(0x80300000, cpu_idx, ns->sync_info.cpus,
                           icount)) {
+                if (ns->simpoint_info.bbv_limits) {
+                    for (int h = 0; h < ns->sync_info.cpus; h++) {
+                        info_report("BBV checkpoint hart %d prefix %" PRId64,
+                                    h, relative_kernel_exec_insns(ns, h));
+                    }
+                }
                 /* Consume the SimPoint only after its checkpoint is written. */
                 ns->cpt_func.update_cpt_limit_instructions(ns, icount);
                 ns->cpt_func.after_take_cpt(ns, cpu_idx);
